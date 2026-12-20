@@ -15,13 +15,22 @@ redis_client: Redis | None = None
 async def connect_to_redis():
     global redis_client
 
-    redis_client = Redis.from_url(
+    client = Redis.from_url(
         REDIS_URL,
         decode_responses=True,
-        max_connections=20
+        max_connections=20,
+        # redis-py 8 defaults to RESP3 and sends HELLO. Some Redis-compatible
+        # services still support only RESP2, which is sufficient for our use.
+        protocol=2,
     )
 
-    await redis_client.ping()
+    try:
+        await client.ping()
+    except Exception:
+        await client.aclose()
+        raise
+
+    redis_client = client
 
     print("Redis connection established")
 

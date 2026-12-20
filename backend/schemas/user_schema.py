@@ -7,3 +7,4 @@ class UserSchema(BaseModel):
     email: str = Field(description="user email id")
     gender: Literal["Male", "Female"] = Field(description="user gender")
     password: str = Field(min_length=8, max_length=128, description="user password")
+    phone_no: str = Field(min_length=10, max_length=13, description="users phone number" )

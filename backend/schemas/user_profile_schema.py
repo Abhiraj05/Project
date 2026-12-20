@@ -1,5 +1,4 @@
-from pydantic import BaseModel, Field ,ConfigDict , EmailStr
-from datetime import date
+from pydantic import BaseModel, Field, ConfigDict, EmailStr, field_validator
 from typing import Literal
 
 pref_travel_style = Literal["adventure", "relaxation", "luxury", "culture", "budget", "family"]
@@ -15,8 +14,15 @@ class EditPersonalInfo(BaseModel):
 class UserProfileFetch(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    full_name: str
+    fullname: str = Field(min_length=2, max_length=50)
     email: EmailStr
-    travel_style: list[str] 
-    budget_preference: list[str] 
+    travel_style: str = "adventure"
+    budget: str = "budget"
+    preferences: list[str] = Field(default_factory=list)
+
+    @field_validator("travel_style", "budget", mode="before")
+    @classmethod
+    def normalize_lowercase(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower().replace("_", "-")
+        return value
