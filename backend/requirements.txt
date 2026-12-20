@@ -1,6 +1,12 @@
 fastapi[standard]
+email-validator
+httpx
+Jinja2
+python-multipart
 langchain
+langchain-groq
 langgraph
+groq
 python-dotenv
 SQLAlchemy  
 psycopg[binary]
