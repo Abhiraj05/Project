@@ -1,58 +1,10 @@
-import os
-from dotenv import load_dotenv
 from datetime import datetime
-from fastmcp import Client
 from langchain_core.tools import tool
+from mcp_integration.ignav_mcp_client import call_ignav_tool
 
 
-load_dotenv()
-MCP_URL = os.getenv("MCP_URL")
 
-
-@tool
-async def search_destinations(
-    origin: str,
-    country: str,
-    budget: int,
-    duration: int,
-    travel_type: str,
-    season: str,
-    travellers: int
-):
-    """get famous tourist destinations based on travel preferences."""
-
-    if not origin.strip():
-        raise ValueError("Origin cannot be empty")
-
-    if not country.strip():
-        raise ValueError("Country cannot be empty")
-
-    if budget <= 0:
-        raise ValueError("Budget must be greater than zero")
-
-    if duration <= 0:
-        raise ValueError("Duration must be greater than zero")
-
-    if travellers <= 0:
-        raise ValueError("Travellers must be at least 1")
-
-    async with Client(MCP_URL) as client:
-        result = await client.call_tool(
-            "search_destinations",
-            {
-                "origin": origin,
-                "country": country,
-                "budget": budget,
-                "duration": duration,
-                "travel_type": travel_type,
-                "season": season,
-                "travellers": travellers
-            }
-        )
-
-        return result.content
-
-
+   
 @tool
 async def search_flights(
     origin: str,
@@ -106,22 +58,20 @@ async def search_flights(
     ]:
         raise ValueError("Invalid cabin class")
 
-    async with Client(MCP_URL) as client:
-        result = await client.call_tool(
-            "search_flights",
-            {
-                "origin": origin,
-                "destination": destination,
-                "date": date,
-                "adults": adults,
-                "children": children,
-                "infants": infants,
-                "cabin_class": cabin_class,
-                **({"return_date": return_date} if return_date else {})
-            }
-        )
-
-        return result.content
+    result = await call_ignav_tool(
+        "search_flights",
+        {
+            "origin": origin,
+            "destination": destination,
+            "date": date,
+            "adults": adults,
+            "children": children,
+            "infants": infants,
+            "cabin_class": cabin_class,
+            **({"return_date": return_date} if return_date else {})
+        }
+    )
+    return result.content
 
 
 @tool
@@ -138,17 +88,15 @@ async def get_restaurants(
     if guests <= 0:
         raise ValueError("guests must be at least 1")
 
-    async with Client(MCP_URL) as client:
-        result = await client.call_tool(
-            "search_restaurants",
-            {
-                "location": location,
-                "cuisine": cuisine,
-                "guests": guests
-            }
-        )
-
-        return result.content
+    result = await call_ignav_tool(
+        "search_restaurants",
+        {
+            "location": location,
+            "cuisine": cuisine,
+            "guests": guests
+        }
+    )
+    return result.content
 
 
 @tool
@@ -188,19 +136,17 @@ async def search_hotels(
     if guests <= 0:
         raise ValueError("guests must be at least 1")
 
-    async with Client(MCP_URL) as client:
-        result = await client.call_tool(
-            "search_hotels",
-            {
-                "city": city,
-                "checkin": checkin,
-                "checkout": checkout,
-                "rooms": rooms,
-                "guests": guests
-            }
-        )
-
-        return result.content
+    result = await call_ignav_tool(
+        "search_hotels",
+        {
+            "city": city,
+            "checkin": checkin,
+            "checkout": checkout,
+            "rooms": rooms,
+            "guests": guests
+        }
+    )
+    return result.content
 
 
 @tool
@@ -208,15 +154,11 @@ async def prepare_hotel_booking(booking_token: str):
     """lock the selected hotel room and confirm the price.
     returns booking session ID, room details and cancellation policy."""
 
-    async with Client(MCP_URL) as client:
-        result = await client.call_tool(
-            "prepare_hotel_booking",
-            {
-                "booking_token": booking_token
-            }
-        )
-
-        return result.content
+    result = await call_ignav_tool(
+        "prepare_hotel_booking",
+        {"booking_token": booking_token}
+    )
+    return result.content
 
 
 @tool
@@ -231,23 +173,18 @@ async def create_hotel_booking(
     """create a hotel booking using the prepared booking session.
     returns booking details and payment URL."""
 
-    async with Client(MCP_URL) as client:
-        arguments = {
-            "booking_session": booking_session,
-            "guests": guests,
-            "contact_email": contact_email,
-            "contact_phone": contact_phone
-        }
+    arguments = {
+        "booking_session": booking_session,
+        "guests": guests,
+        "contact_email": contact_email,
+        "contact_phone": contact_phone
+    }
 
-        if special_requests is not None:
-            arguments["special_requests"] = special_requests
+    if special_requests is not None:
+        arguments["special_requests"] = special_requests
 
-        if city is not None:
-            arguments["city"] = city
+    if city is not None:
+        arguments["city"] = city
 
-        result = await client.call_tool(
-            "create_hotel_booking",
-            arguments
-        )
-
-        return result.content
+    result = await call_ignav_tool("create_hotel_booking", arguments)
+    return result.content

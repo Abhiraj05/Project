@@ -4,7 +4,7 @@ from fastapi_mail import ConnectionConfig, FastMail
 from fastapi_mail import MessageSchema, MessageType
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from core.email_config import settings
-from cache.redis_client import redis_connection
+from cache.redis_client import get_redis_client
 
 
 # mail connection config
@@ -20,10 +20,6 @@ conf = ConnectionConfig(
 )
 
 fm = FastMail(conf)
-
-
-# redis client connection
-redis = redis_connection()
 
 
 # queue key
@@ -104,12 +100,12 @@ async def create_mail(email_sub, recipient_email, email_body):
         "recipient_email": recipient_email,
         "email_body": email_body
     }
-    await redis.lpush(QUEUEKEY, json.dumps(job))
+    await get_redis_client().lpush(QUEUEKEY, json.dumps(job))
 
 
 # sends email to reciptent
 async def send_mail():
-    raw = await redis.rpop(QUEUEKEY)
+    raw = await get_redis_client().rpop(QUEUEKEY)
     if not raw:
         return {"message": "no jobs in the queue !"}
     else:

@@ -1,19 +1,33 @@
 import os
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
-from tools.travel_tools import search_destinations, search_flights, get_restaurants, search_hotels, prepare_hotel_booking, create_hotel_booking
+
+from langchain_groq import ChatGroq
+from langchain.agents import create_agent
+from langchain.agents.structured_output import ToolStrategy
+
+from services.tool_registry import get_all_tools
+from prompt.custom_trip import CUSTOM_TRIP_PROMPT
+from schemas.trip_plan_schema import CustomTripItinerary
 
 load_dotenv()
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
-tools = [
-    search_destinations,
-    search_flights,
-    get_restaurants,
-    search_hotels,
-    prepare_hotel_booking,
-    create_hotel_booking
-]
+llm = ChatGroq(
+    model=os.getenv("GROQ_MODEL"),
+    api_key=os.getenv("GROQ_API_KEY"),
+    temperature=0,
+    max_tokens=8000
+)
 
-llm = ChatGoogleGenerativeAI(model="gemini-3-flash-preview")
-llm_with_tools = llm.bind_tools(tools)
+
+async def get_travel_agent():
+
+    tools = await get_all_tools()
+
+    agent = create_agent(
+        model=llm,
+        tools=tools,
+        system_prompt=CUSTOM_TRIP_PROMPT,
+        response_format=ToolStrategy(CustomTripItinerary),
+    )
+
+    return agent

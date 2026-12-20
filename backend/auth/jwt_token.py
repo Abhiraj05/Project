@@ -22,7 +22,7 @@ def create_token(data: dict):
     return token
 
 
-oauth2scheme = OAuth2PasswordBearer(tokenUrl="login")
+oauth2scheme = OAuth2PasswordBearer(tokenUrl="/auth/signin")
 
 # get's the current loggedIn user
 async def get_current_user(token: str = Depends(oauth2scheme), db: AsyncSession = Depends(create_db_connection)):
@@ -32,7 +32,7 @@ async def get_current_user(token: str = Depends(oauth2scheme), db: AsyncSession 
         user_query = await db.execute(select(Users).where(Users.email == email))
         is_user = user_query.mappings().first()
         if is_user is not None:
-            user = is_user["User"]
+            user = is_user["Users"]
             return user
     except Exception as e:
         print(e)

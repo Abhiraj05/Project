@@ -13,5 +13,13 @@ router = APIRouter(
 
 
 @router.post("/")
-async def create_user_preferences(preference_data: UserPreferencesCreate,Users:Depends(get_current_user) , db: AsyncSession = Depends(create_db_connection)):
-    return await Preference_Recommendation_Service.create_user_preferences(db=db, user_id=Users.id, preference_data=preference_data)
+async def create_user_preferences(
+    preference_data: UserPreferencesCreate,
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(create_db_connection),
+):
+    return await Preference_Recommendation_Service.create_user_preferences(
+        db=db,
+        user_id=current_user.id,
+        preference_data=preference_data,
+    )

@@ -1,6 +1,6 @@
-from pydantic import BaseModel, Field ,ConfigDict, model_validator
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import date, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 TravelInterest = Literal[
     "adventure",
@@ -12,6 +12,7 @@ TravelInterest = Literal[
 ] 
 
 class TripPlanCreate(BaseModel):
+    origin: str = Field(min_length=2, max_length=100)
     destination: str = Field(description="name of the destination", min_length=2, max_length=100)
     departure_date: date
     return_date: date
@@ -23,27 +24,76 @@ class TripPlanCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_dates(self):
-        if self.return_date < self.departure_date:
-            raise ValueError("Return date cannot be before departure date")
+        if self.return_date <= self.departure_date:
+            raise ValueError("Return date must be after departure date")
         if (self.return_date - self.departure_date).days >= 31:
             raise ValueError("Trip duration cannot exceed 31 calendar days")
         return self
 
 
+class FlightInformation(BaseModel):
+    search_status: Literal["success", "unavailable"] = "unavailable"
+    # Flight tool response fields can vary; preserve the returned data as-is.
+    flight_options: list[Any] = Field(default_factory=list)
+    search_note: str | None = Field(default=None, max_length=300)
+
+
+class PlaceRecommendation(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    details: str = Field(default="", max_length=500)
+    price_note: str | None = Field(default=None, max_length=200)
+
+
+class TripCostBreakdown(BaseModel):
+    flights: float = Field(ge=0)
+    accommodation: float = Field(ge=0)
+    food: float = Field(ge=0)
+    transportation: float = Field(ge=0)
+    activities: float = Field(ge=0)
+
+
+class TripActivity(BaseModel):
+    time: str | None = Field(default=None, max_length=40)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    estimated_cost: float = Field(default=0, ge=0)
+
+
+class TripDay(BaseModel):
+    day_number: int = Field(ge=1, le=31)
+    date: date
+    title: str = Field(min_length=1, max_length=120)
+    activities: list[TripActivity] = Field(min_length=1, max_length=5)
+
 
 class CustomTripItinerary(BaseModel):
+    origin: str = Field(min_length=2, max_length=100)
     destination: str = Field(min_length=2, max_length=100)
     departure_date: date
     return_date: date
     travelers: int = Field(gt=0, le=20)
-    estimated_total_cost: float = Field(ge=0)
-    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    total_budget: float = Field(gt=0)
+    estimated_total_cost: float = Field(default=0, ge=0)
+    currency: Literal["INR"] = "INR"
     summary: str = Field(min_length=10, max_length=500)
+    cost_breakdown: TripCostBreakdown
+    flight_information: FlightInformation = Field(default_factory=FlightInformation)
+    accommodation_recommendations: list[PlaceRecommendation] = Field(
+        default_factory=list, max_length=5
+    )
+    restaurant_recommendations: list[PlaceRecommendation] = Field(
+        default_factory=list, max_length=5
+    )
     days: list[TripDay] = Field(min_length=1, max_length=31)
-    practical_tips: list[str] = Field(min_length=1, max_length=8)
+    practical_tips: list[str] = Field(default_factory=list, max_length=8)
+    budget_status: Literal["within_budget", "over_budget", "incomplete"] = "incomplete"
+    data_limitations: list[str] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def validate_itinerary_dates(self):
+        if self.return_date <= self.departure_date:
+            raise ValueError("Return date must be after departure date")
+
         expected_day_count = (self.return_date - self.departure_date).days + 1
         if len(self.days) != expected_day_count:
             raise ValueError("Itinerary must include exactly one day for each trip date")
@@ -53,13 +103,13 @@ class CustomTripItinerary(BaseModel):
             if day.day_number != index + 1 or day.date != expected_date:
                 raise ValueError("Itinerary days must be numbered and dated consecutively")
 
-        activity_total = sum(
-            activity.estimated_cost
-            for day in self.days
-            for activity in day.activities
+        self.estimated_total_cost = round(
+            sum(self.cost_breakdown.model_dump().values()), 2
         )
-        if activity_total > self.estimated_total_cost:
-            raise ValueError("Activity estimates cannot exceed the estimated trip total")
+        if self.estimated_total_cost > self.total_budget:
+            self.budget_status = "over_budget"
+        elif self.flight_information.search_status != "success":
+            self.budget_status = "incomplete"
 
         return self
 

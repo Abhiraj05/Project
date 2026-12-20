@@ -6,11 +6,14 @@ from services.llm_services import Generate_Trip_Service
 
 class Trip_Generation_Service:
     async def generate_trip(trip_plan_data: TripPlanCreate, current_user, db: AsyncSession):
+        itinerary = await Generate_Trip_Service.generate_trip(trip_plan_data.model_dump())
+
         db_generate_trip = CustomTripPlan(
             user_id=current_user.id,
             created_at=datetime.now(),
-            **trip_plan_data.model_dump(),
+            **trip_plan_data.model_dump(exclude={"origin"}),
         )
+
         try:
             db.add(db_generate_trip)
             await db.commit()
@@ -18,8 +21,6 @@ class Trip_Generation_Service:
         except Exception:
             await db.rollback()
             raise
-
-        itinerary = await Generate_Trip_Service.generate_trip(trip_plan_data.model_dump())
 
         return {
             "trip": db_generate_trip,
