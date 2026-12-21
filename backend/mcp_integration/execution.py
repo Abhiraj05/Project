@@ -192,6 +192,7 @@ class MCPExecutionManager:
         operation: Callable[[], Awaitable[T]],
         retryable: bool = True,
         request_id: str | None = None,
+        on_retry: Callable[[int, str], None] | None = None,
     ) -> T | str:
         request_id = request_id or request_id_context.get() or str(uuid.uuid4())
         token = str(uuid.uuid4())
@@ -222,6 +223,16 @@ class MCPExecutionManager:
                     except Exception as exc:
                         transient = _is_transient(exc)
                         circuit_state = "closed"
+                        if isinstance(exc, (AttributeError, TypeError, KeyError)):
+                            logger.exception(
+                                "MCP programming or response parsing error; retry disabled",
+                                extra={
+                                    "request_id": request_id,
+                                    "mcp_tool": tool_name,
+                                    "error_category": type(exc).__name__,
+                                },
+                            )
+                            raise
                         if transient:
                             try:
                                 circuit_state = await self._circuit_failure()
@@ -236,6 +247,11 @@ class MCPExecutionManager:
                                 delay = settings.retry_base_delay * (2 ** retries)
                                 delay *= random.uniform(0.75, 1.25)
                             retries += 1
+                            if on_retry is not None:
+                                try:
+                                    on_retry(retries, type(exc).__name__)
+                                except Exception:
+                                    logger.debug("MCP retry observer failed", extra={"mcp_tool": tool_name})
                             logger.warning(
                                 "MCP transient failure; retry scheduled",
                                 extra={

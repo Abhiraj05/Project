@@ -11,6 +11,36 @@ TravelInterest = Literal[
     "shopping",
 ] 
 
+
+class DailyBudgetAllocation(BaseModel):
+    date: date
+    amount_inr: int = Field(ge=0)
+
+
+class TripBudgetAllocation(BaseModel):
+    """Gemini's whole-group INR envelopes, validated independently in Python."""
+
+    currency: Literal["INR"]
+    flights_inr: int = Field(ge=0)
+    accommodation_inr: int = Field(ge=0)
+    food_inr: int = Field(ge=0)
+    activities_inr: int = Field(ge=0)
+    transportation_inr: int = Field(ge=0)
+    other_inr: int = Field(ge=0)
+    daily_food: list[DailyBudgetAllocation]
+    daily_activities: list[DailyBudgetAllocation]
+
+    @property
+    def total_allocated_inr(self) -> int:
+        return sum((
+            self.flights_inr,
+            self.accommodation_inr,
+            self.food_inr,
+            self.activities_inr,
+            self.transportation_inr,
+            self.other_inr,
+        ))
+
 class TripPlanCreate(BaseModel):
     origin: str = Field(min_length=2, max_length=100)
     destination: str = Field(description="name of the destination", min_length=2, max_length=100)
@@ -34,12 +64,15 @@ class TripPlanCreate(BaseModel):
 class FlightInformation(BaseModel):
     search_status: Literal["success", "unavailable"] = "unavailable"
     # Flight tool response fields can vary; preserve the returned data as-is.
-    flight_options: list[Any] = Field(default_factory=list)
+    # Flight provider fields vary; an object item schema avoids emitting an
+    # unconstrained JSON Schema item (`items: {}`) to Gemini structured output.
+    flight_options: list[dict[str, Any]] = Field(default_factory=list, max_length=1)
     search_note: str | None = Field(default=None, max_length=300)
 
 
 class PlaceRecommendation(BaseModel):
     name: str = Field(min_length=1, max_length=150)
+    provider_id: str | None = Field(default=None, max_length=512)
     details: str = Field(default="", max_length=500)
     price_note: str | None = Field(default=None, max_length=200)
 
@@ -53,6 +86,7 @@ class TripCostBreakdown(BaseModel):
 
 
 class TripActivity(BaseModel):
+    provider_id: str | None = Field(default=None, max_length=512)
     time: str | None = Field(default=None, max_length=40)
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
@@ -63,7 +97,7 @@ class TripDay(BaseModel):
     day_number: int = Field(ge=1, le=31)
     date: date
     title: str = Field(min_length=1, max_length=120)
-    activities: list[TripActivity] = Field(min_length=1, max_length=5)
+    activities: list[TripActivity] = Field(min_length=1, max_length=1)
 
 
 class CustomTripItinerary(BaseModel):
@@ -79,10 +113,10 @@ class CustomTripItinerary(BaseModel):
     cost_breakdown: TripCostBreakdown
     flight_information: FlightInformation = Field(default_factory=FlightInformation)
     accommodation_recommendations: list[PlaceRecommendation] = Field(
-        default_factory=list, max_length=5
+        default_factory=list, max_length=1
     )
     restaurant_recommendations: list[PlaceRecommendation] = Field(
-        default_factory=list, max_length=5
+        default_factory=list, max_length=1
     )
     days: list[TripDay] = Field(min_length=1, max_length=31)
     practical_tips: list[str] = Field(default_factory=list, max_length=8)
@@ -108,7 +142,7 @@ class CustomTripItinerary(BaseModel):
         )
         if self.estimated_total_cost > self.total_budget:
             self.budget_status = "over_budget"
-        elif self.flight_information.search_status != "success":
+        elif self.flight_information.search_status != "success" or self.data_limitations:
             self.budget_status = "incomplete"
 
         return self

@@ -20,11 +20,24 @@ def _positive_float(name: str, default: float, *, minimum: float = 0.1) -> float
     return value
 
 
+def _bounded_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    value = int(os.getenv(name, str(default)))
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
 @dataclass(frozen=True)
 class MCPSettings:
     max_concurrent_calls: int = _positive_int("MCP_MAX_CONCURRENT_CALLS", 8)
     tool_timeout: float = _positive_float("MCP_TOOL_TIMEOUT", 20.0)
     trip_timeout: float = _positive_float("MCP_TRIP_TIMEOUT", 120.0)
+    max_research_rounds: int = _bounded_int(
+        "TRIP_MAX_RESEARCH_ROUNDS", 2, minimum=1, maximum=2
+    )
+    max_reallocation_cycles: int = _bounded_int(
+        "TRIP_MAX_REALLOCATION_CYCLES", 1, minimum=0, maximum=1
+    )
     max_retries: int = _positive_int("MCP_MAX_RETRIES", 2, minimum=0)
     retry_base_delay: float = _positive_float("MCP_RETRY_BASE_DELAY", 0.5)
     circuit_breaker_threshold: int = _positive_int(

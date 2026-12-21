@@ -16,10 +16,12 @@ from langchain_core.tools import StructuredTool
 
 from cache.redis_client import get_redis_client
 from mcp_integration.config import settings
+from observability.tracing import observation, update_observation
 from mcp_integration.execution import (
     _is_transient,
     _retry_after_seconds,
     mcp_execution,
+    request_id_context,
 )
 from mcp_integration.clients import MCPServerConfig, configured_servers, create_mcp_client
 from mcp_integration.geoapify_mcp_client import _create_client as _create_geoapify_client
@@ -69,6 +71,322 @@ NUITEE_ALLOWED_PREFIXES = (
 NUITEE_BLOCKED_TERMS = (
     "book", "cancel", "create", "delete", "modify", "payment", "reserve", "update",
 )
+
+
+def _tool_result_summary(content: Any) -> tuple[int, dict[str, int]]:
+    """Summarize output size and array counts without logging provider data."""
+    if isinstance(content, tuple) and content:
+        content = content[0]
+    serialized = json.dumps(content, default=str, ensure_ascii=False)
+    roots: list[Any] = [content]
+    if isinstance(content, str):
+        try:
+            roots.append(json.loads(content))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(content, list):
+        for block in content:
+            text = getattr(block, "text", None)
+            if isinstance(block, dict):
+                text = block.get("text", text)
+            if isinstance(text, str):
+                try:
+                    roots.append(json.loads(text))
+                except (TypeError, ValueError):
+                    continue
+
+    item_counts: dict[str, int] = {}
+
+    def visit(value: Any, path: str, depth: int) -> None:
+        if depth > 4 or len(item_counts) >= 20:
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                if isinstance(child, list):
+                    item_counts[child_path] = len(child)
+                visit(child, child_path, depth + 1)
+        elif isinstance(value, list):
+            for index, child in enumerate(value[:10]):
+                visit(child, f"{path}[{index}]", depth + 1)
+
+    for root in roots:
+        visit(root, "", 0)
+    return len(serialized), item_counts
+
+
+_RESULT_COLLECTION_KEYS = frozenset({
+    "itineraries", "flights", "hotels", "hotel", "restaurants", "places",
+    "activities", "tours", "recommendations", "results", "options", "offers",
+    "matches", "data", "features", "rates", "rooms",
+})
+_PRICE_KEYS = frozenset({
+    "price", "totalprice", "total_price", "amount", "fare", "total", "value",
+})
+
+
+def _item_price(item: Any, inherited_currency: str = "") -> tuple[float, str] | None:
+    """Find a comparable numeric total price in a provider result item."""
+    if isinstance(item, dict):
+        currency = inherited_currency
+        for key, value in item.items():
+            if str(key).casefold() in {"currency", "currencycode", "currency_code"} and isinstance(value, str):
+                currency = value.upper()
+                break
+        for key, value in item.items():
+            if str(key).casefold() in _PRICE_KEYS:
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return float(value), currency
+                if isinstance(value, str):
+                    try:
+                        return float(value.replace(",", "")), currency
+                    except ValueError:
+                        pass
+                found = _item_price(value, currency)
+                if found is not None:
+                    return found
+        for value in item.values():
+            found = _item_price(value, currency)
+            if found is not None:
+                return found
+    elif isinstance(item, list):
+        for child in item:
+            found = _item_price(child, inherited_currency)
+            if found is not None:
+                return found
+    return None
+
+
+def _best_single_result(items: list[Any]) -> list[Any]:
+    if len(items) <= 1:
+        return items[:1]
+    priced = [_item_price(item) for item in items]
+    if all(price is not None for price in priced):
+        currencies = {price[1] for price in priced if price is not None}
+        if len(currencies) == 1:
+            return [items[min(range(len(items)), key=lambda index: priced[index][0])]]
+    # Keep the provider's first-ranked item when prices are missing or incomparable.
+    return items[:1]
+
+
+def _cap_result_lists(value: Any, key: str | None = None) -> Any:
+    """Keep one result per recommendation collection, preserving nested trip data."""
+    if isinstance(value, dict):
+        return {field: _cap_result_lists(child, str(field).casefold()) for field, child in value.items()}
+    if isinstance(value, list):
+        if key is None or key in _RESULT_COLLECTION_KEYS:
+            return [_cap_result_lists(child) for child in _best_single_result(value)]
+        return [_cap_result_lists(child) for child in value]
+    if isinstance(value, str) and len(value) > 180:
+        return value[:177] + "..."
+    return value
+
+
+_FLIGHT_FIELDS = (
+    "price", "fare", "amount", "currency", "total", "airline", "carrier",
+    "duration", "stop", "depart", "arrival", "origin", "destination",
+    "airport", "flight", "number", "time", "date", "id", "name", "leg",
+    "segment", "itinerary", "status",
+)
+_ACTIVITY_FIELDS = (
+    "id", "code", "name", "title", "description", "price", "currency",
+    "amount", "total", "duration", "rating", "date", "time", "start",
+    "end", "location", "address", "category", "availability",
+)
+_HOTEL_FIELDS = (
+    "id", "code", "name", "title", "address", "city", "country", "rating",
+    "stars", "price", "currency", "amount", "total", "room", "occupancy",
+    "checkin", "checkout", "rate", "tax", "availability", "status",
+)
+_PLACE_FIELDS = (
+    "id", "name", "address", "city", "country", "lat", "lon", "latitude",
+    "longitude", "category", "distance", "website", "opening", "phone",
+)
+
+
+def _project_result_fields(value: Any, fields: tuple[str, ...], depth: int = 0) -> Any:
+    """Drop provider fields the itinerary cannot use and bound nested payloads."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        projected = {}
+        for key, child in value.items():
+            normalized = str(key).casefold()
+            relevant = any(field in normalized for field in fields)
+            wrapper = normalized in {"data", "result", "results", "response", "features"}
+            if not relevant and not wrapper and not isinstance(child, (dict, list)):
+                continue
+            compact = _project_result_fields(child, fields, depth + 1)
+            if compact not in (None, {}, []):
+                projected[key] = compact
+        return projected
+    if isinstance(value, list):
+        source = _best_single_result(value) if depth == 0 else value[:3]
+        return [item for child in source if (item := _project_result_fields(child, fields, depth + 1)) not in (None, {}, [])]
+    if isinstance(value, str):
+        return value[:160]
+    return value if isinstance(value, (int, float, bool)) or value is None else str(value)[:160]
+
+
+def _compact_flight_result(value: Any, depth: int = 0, key: str | None = None) -> Any:
+    """Retain one selected itinerary and its complete round-trip legs/segments."""
+    if depth > 7:
+        return None
+    if isinstance(value, dict):
+        compacted = {}
+        for key, child in value.items():
+            normalized = str(key).casefold()
+            relevant = any(field in normalized for field in _FLIGHT_FIELDS)
+            if not relevant and not isinstance(child, (dict, list)):
+                continue
+            compact_child = _compact_flight_result(child, depth + 1, normalized)
+            if compact_child not in (None, {}, []):
+                compacted[key] = compact_child
+        return compacted
+    if isinstance(value, list):
+        source = _best_single_result(value) if key is None or key in _RESULT_COLLECTION_KEYS else value
+        items = [_compact_flight_result(child, depth + 1) for child in source]
+        return [item for item in items if item not in (None, {}, [])]
+    if isinstance(value, (str, int, float, bool)):
+        return value[:120] if isinstance(value, str) else value
+    return None
+
+
+def _prepare_tool_content(tool_name: str, content: Any) -> Any:
+    """Parse JSON tool text, cap result arrays, and compact flight search payloads."""
+    parsed = None
+    if isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            return content
+    elif isinstance(content, list):
+        prepared_blocks = []
+        changed = False
+        for block in content:
+            text = getattr(block, "text", None)
+            if isinstance(block, dict):
+                text = block.get("text", text)
+            if not isinstance(text, str):
+                prepared_blocks.append(block)
+                continue
+            try:
+                block_data = json.loads(text)
+                block_data = _cap_result_lists(block_data)
+                if tool_name.endswith("__search_flights"):
+                    block_data = _compact_flight_result(block_data)
+                elif tool_name.endswith("__search_experience_tours"):
+                    block_data = _project_result_fields(block_data, _ACTIVITY_FIELDS)
+                elif tool_name.endswith("__get_data_hotels") or tool_name.endswith("__get_public_price"):
+                    block_data = _project_result_fields(block_data, _HOTEL_FIELDS)
+                elif tool_name.endswith("__search_places") or tool_name.endswith("__geocode_address"):
+                    block_data = _project_result_fields(block_data, _PLACE_FIELDS)
+                compact_text = json.dumps(block_data, ensure_ascii=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                compact_text = text[:180] + "..." if len(text) > 180 else text
+            changed = changed or compact_text != text
+            if isinstance(block, dict):
+                prepared_blocks.append({**block, "text": compact_text})
+            elif hasattr(block, "model_copy"):
+                prepared_blocks.append(block.model_copy(update={"text": compact_text}))
+            else:
+                prepared_blocks.append(compact_text)
+        if changed:
+            return prepared_blocks[0].get("text") if len(prepared_blocks) == 1 and isinstance(prepared_blocks[0], dict) else prepared_blocks
+        return _cap_result_lists(content)
+    if parsed is None:
+        return _cap_result_lists(content)
+    parsed = _cap_result_lists(parsed)
+    if tool_name.endswith("__search_flights"):
+        parsed = _compact_flight_result(parsed)
+    elif tool_name.endswith("__search_experience_tours"):
+        parsed = _project_result_fields(parsed, _ACTIVITY_FIELDS)
+    elif tool_name.endswith("__get_data_hotels") or tool_name.endswith("__get_public_price"):
+        parsed = _project_result_fields(parsed, _HOTEL_FIELDS)
+    elif tool_name.endswith("__search_places") or tool_name.endswith("__geocode_address"):
+        parsed = _project_result_fields(parsed, _PLACE_FIELDS)
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+
+
+def _mcp_attribute(value: Any, *names: str) -> Any:
+    """Read SDK-specific MCP response attributes without assuming a SDK model."""
+    for name in names:
+        if isinstance(value, dict) and name in value:
+            return value[name]
+        if hasattr(value, name):
+            try:
+                return getattr(value, name)
+            except (AttributeError, TypeError):
+                continue
+    return None
+
+
+def _parse_mcp_text(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return text
+
+
+def normalize_mcp_result(result: Any) -> tuple[Any, Any]:
+    """Normalize tuple, CallToolResult, structured-content and text-block responses."""
+    artifact = None
+    payload = result
+    if isinstance(result, tuple):
+        if not result:
+            return None, None
+        payload = result[0]
+        if len(result) > 1:
+            artifact = result[1]
+
+    structured = _mcp_attribute(payload, "structuredContent", "structured_content")
+    is_error = _mcp_attribute(payload, "isError", "is_error")
+    content = _mcp_attribute(payload, "content")
+    if structured is not None:
+        payload = structured
+    elif content is not None:
+        payload = content
+
+    if isinstance(payload, list):
+        blocks: list[Any] = []
+        for block in payload:
+            if isinstance(block, dict):
+                text = block.get("text")
+                if text is None:
+                    blocks.append(block)
+                    continue
+            else:
+                text = getattr(block, "text", None)
+                if text is None:
+                    blocks.append(block)
+                    continue
+            blocks.append(_parse_mcp_text(text) if isinstance(text, str) else text)
+        payload = blocks[0] if len(blocks) == 1 else blocks
+    elif isinstance(payload, str):
+        payload = _parse_mcp_text(payload)
+
+    if is_error:
+        if isinstance(payload, dict):
+            payload = {**payload, "status": "error"}
+        else:
+            payload = {"status": "error", "result": payload}
+    return payload, artifact
+
+
+def _enforce_trip_search_limits(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Apply limits verified in the discovered provider schemas."""
+    bounded = dict(arguments)
+    if tool_name == "ignav__search_flights":
+        bounded["max_results"] = 1
+        bounded["market"] = "IN"
+    elif tool_name in {
+        "nuitee__get_data_hotels",
+        "geoapify__search_places",
+    }:
+        bounded["limit"] = 1
+    elif tool_name == "nuitee__search_experience_tours":
+        bounded["pagination[limit]"] = 1
+    return bounded
 
 
 class MCPRuntime:
@@ -277,18 +595,90 @@ class MCPRuntime:
         self._source_tools[qualified_name] = (server_name, tool)
 
         async def guarded_call(**arguments: Any) -> tuple[Any, Any]:
+            arguments = _enforce_trip_search_limits(qualified_name, arguments)
+
             async def invoke() -> Any:
                 return await tool.coroutine(**arguments)
 
-            result = await mcp_execution.execute(
-                tool_name=qualified_name,
-                operation=invoke,
-                retryable=retryable,
-            )
-            if isinstance(result, str):
-                return result, None
+            with observation(
+                f"mcp_{qualified_name}",
+                as_type="tool",
+                input={"tool": qualified_name, "arguments": arguments},
+                metadata={"server": server_name, "tool": qualified_name},
+            ) as tool_observation:
+                try:
+                    def record_retry(retry_count: int, error_category: str) -> None:
+                        update_observation(tool_observation, metadata={
+                            "server": server_name,
+                            "tool": qualified_name,
+                            "retry_count": retry_count,
+                            "retry_reason": error_category,
+                        })
 
-            content, artifact = result
+                    result = await mcp_execution.execute(
+                        tool_name=qualified_name,
+                        operation=invoke,
+                        retryable=retryable,
+                        on_retry=record_retry,
+                    )
+                    normalized_content, normalized_artifact = normalize_mcp_result(result)
+                    traced_content = normalized_content
+                    logger.info(
+                        "MCP result response shape",
+                        extra={
+                            "request_id": request_id_context.get(),
+                            "mcp_server": server_name,
+                            "mcp_tool": qualified_name,
+                            "actual_result_type": type(result).__name__,
+                            "response_content_type": type(normalized_content).__name__,
+                            "parsing_outcome": "normalized",
+                            "mcp_is_error": bool(_mcp_attribute(result, "isError", "is_error")),
+                        },
+                    )
+                    result_status: dict[str, Any] = {"status": "success"}
+                    try:
+                        parsed_status = json.loads(traced_content) if isinstance(traced_content, str) else traced_content
+                        if isinstance(parsed_status, dict) and parsed_status.get("status") == "error":
+                            result_status = {
+                                "status": "error",
+                                "error_category": parsed_status.get("error_category", "provider_error"),
+                                "retry_count": parsed_status.get("retry_count", 0),
+                            }
+                    except (TypeError, ValueError):
+                        result_status = {"status": "malformed_or_plain_text"}
+                    result_chars, result_list_counts = _tool_result_summary(traced_content)
+                    update_observation(
+                        tool_observation,
+                        output=traced_content,
+                        metadata={
+                            "server": server_name,
+                            "tool": qualified_name,
+                            "result_chars": result_chars,
+                            "result_list_counts": result_list_counts,
+                            **result_status,
+                        },
+                        level="ERROR" if result_status["status"] == "error" else "DEFAULT",
+                    )
+                except Exception as exc:
+                    update_observation(
+                        tool_observation,
+                        level="ERROR",
+                        status_message=type(exc).__name__,
+                    )
+                    logger.exception(
+                        "MCP guard invocation failed",
+                        extra={"mcp_server": server_name, "mcp_tool": qualified_name},
+                    )
+                    raise
+            content, artifact = normalized_content, normalized_artifact
+            content = _prepare_tool_content(qualified_name, content)
+            output_chars, item_counts = _tool_result_summary(content)
+            logger.warning(
+                "MCP tool result summary: tool=%s forwarded_chars=%d forwarded_list_counts=%s",
+                qualified_name,
+                output_chars,
+                item_counts,
+            )
             serialized = json.dumps(content, default=str, ensure_ascii=False)
             if len(serialized) > settings.max_response_chars:
                 serialized = serialized[: settings.max_response_chars] + " [truncated]"

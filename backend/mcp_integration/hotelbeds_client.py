@@ -25,7 +25,7 @@ class ActivitySearchArgs(BaseModel):
     from_date: date
     to_date: date
     page: int = Field(default=1, ge=1, le=100)
-    items_per_page: int = Field(default=10, ge=1, le=100)
+    items_per_page: int = Field(default=1, ge=1, le=1)
 
     @model_validator(mode="after")
     def validate_date_range(self) -> "ActivitySearchArgs":
