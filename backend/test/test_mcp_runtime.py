@@ -58,13 +58,16 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         runtime = MCPRuntime()
-        with patch.object(runtime_module, "MCPAdapter", return_value=adapter), patch.object(
-            runtime_module, "_create_client", return_value=object()
-        ):
+        server = runtime_module.MCPServerConfig("ignav", "URL", "KEY", "X-Key", frozenset({"search_flights", "search_hotels", "search_restaurants"}))
+        with patch.object(runtime_module, "configured_servers", return_value=(server,)), patch.object(
+            runtime_module, "MCPAdapter", return_value=adapter
+        ), patch.dict(runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}), patch.object(
+            runtime_module.hotelbeds_activities, "start", new=AsyncMock()
+        ), patch.object(runtime_module.hotelbeds_activities, "get_tools", return_value=[]):
             first = await runtime.get_tools()
             second = await runtime.get_tools()
             self.assertEqual([tool.name for tool in first], [
-                "search_flights", "search_hotels", "search_restaurants"
+                "ignav__search_flights", "ignav__search_hotels", "ignav__search_restaurants"
             ])
             self.assertEqual([tool.name for tool in second], [tool.name for tool in first])
             self.assertTrue(adapter.entered)
@@ -80,12 +83,17 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             tool_timeout=0.1,
             retry_base_delay=0.001,
         )
+        server = runtime_module.MCPServerConfig("ignav", "URL", "KEY", "X-Key", frozenset({"search_flights"}))
         with patch.object(runtime_module, "settings", settings), patch.object(
-            runtime_module, "MCPAdapter", return_value=adapter
-        ), patch.object(runtime_module, "_create_client", return_value=object()):
+            runtime_module, "configured_servers", return_value=(server,)
+        ), patch.object(runtime_module, "MCPAdapter", return_value=adapter), patch.dict(
+            runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}
+        ), patch.object(runtime_module.hotelbeds_activities, "start", new=AsyncMock()), patch.object(
+            runtime_module.hotelbeds_activities, "get_tools", return_value=[]
+        ):
             with self.assertRaises(ConnectionError):
                 await runtime.start()
-        self.assertIsNone(runtime._adapter)
+        self.assertEqual(runtime._adapters, {})
 
     async def test_no_supported_tools_fails_and_closes_adapter(self):
         adapter = FakeAdapter(None, tools=[fake_tool("create_hotel_booking")])
@@ -95,10 +103,15 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             tool_timeout=0.1,
             retry_base_delay=0.001,
         )
+        server = runtime_module.MCPServerConfig("ignav", "URL", "KEY", "X-Key", frozenset())
         with patch.object(runtime_module, "settings", settings), patch.object(
-            runtime_module, "MCPAdapter", return_value=adapter
-        ), patch.object(runtime_module, "_create_client", return_value=object()):
-            with self.assertRaisesRegex(RuntimeError, "none of the supported"):
+            runtime_module, "configured_servers", return_value=(server,)
+        ), patch.object(runtime_module, "MCPAdapter", return_value=adapter), patch.dict(
+            runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}
+        ), patch.object(runtime_module.hotelbeds_activities, "start", new=AsyncMock()), patch.object(
+            runtime_module.hotelbeds_activities, "get_tools", return_value=[]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no allowed read-only tools"):
                 await runtime.start()
         self.assertTrue(adapter.closed)
 
@@ -122,8 +135,9 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
         redis = AsyncMock()
         redis.set.side_effect = ["OK", None]
         runtime = MCPRuntime()
-        runtime._adapter = object()
-        runtime._source_tools = {"create_hotel_booking": BookingTool()}
+        runtime._adapters = {"ignav": object()}
+        runtime._started = True
+        runtime._source_tools = {"ignav__create_hotel_booking": ("ignav", BookingTool())}
         settings = SimpleNamespace(max_response_chars=500, booking_dedupe_ttl=86400)
 
         async def run(**kwargs):

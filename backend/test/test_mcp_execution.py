@@ -80,6 +80,7 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transient_connection_error_retries(self):
         calls = 0
+        retry_events = []
 
         async def operation():
             nonlocal calls
@@ -88,8 +89,13 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
                 raise ConnectionError("network down")
             return "recovered"
 
-        self.assertEqual(await self.manager.execute(tool_name="search_hotels", operation=operation), "recovered")
+        self.assertEqual(await self.manager.execute(
+            tool_name="search_hotels",
+            operation=operation,
+            on_retry=lambda count, reason: retry_events.append((count, reason)),
+        ), "recovered")
         self.assertEqual(calls, 2)
+        self.assertEqual(retry_events, [(1, "ConnectionError")])
 
     async def test_retry_exhaustion_returns_structured_failure(self):
         async def operation():
@@ -258,9 +264,11 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(execution, "settings", self.config), patch(
             "mcp_integration.runtime.settings", self.config
         ), patch("mcp_integration.runtime.mcp_execution.execute", side_effect=run):
-            guarded = MCPRuntime._guard_tool(FakeTool())
+            self.config.max_response_chars = 100
+            guarded = MCPRuntime()._guard_tool(FakeTool(), "ignav")
             content, artifact = await guarded.coroutine(query="flights")
 
+        self.assertIsInstance(content, str)
         self.assertTrue(content.endswith("[truncated]"))
         self.assertIsNone(artifact)
 

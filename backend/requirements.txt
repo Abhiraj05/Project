@@ -4,15 +4,14 @@ httpx
 Jinja2
 python-multipart
 langchain
-langchain-groq
 langgraph
-groq
 python-dotenv
 SQLAlchemy  
 psycopg[binary]
 pwdlib[argon2]
 pyjwt
 langchain-google-genai
+langfuse>=5,<6
 langchain_text_splitters   
 redis[hiredis]                      
 langchain-community

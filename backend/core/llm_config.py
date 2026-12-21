@@ -1,14 +1,16 @@
 import os
-from groq import AsyncGroq
 from dotenv import load_dotenv
+from agent.agent_client import BudgetedChatGoogleGenerativeAI
 
 load_dotenv()
 
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-GROQ_MODEL = os.environ["GROQ_MODEL"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GEMINI_MODEL = os.environ["GEMINI_MODEL"]
 
-client = AsyncGroq(
-    api_key=GROQ_API_KEY,
-    timeout=30.0,
-    max_retries=2
+client = BudgetedChatGoogleGenerativeAI(
+    model=GEMINI_MODEL,
+    google_api_key=GEMINI_API_KEY,
+    temperature=0.3,
+    max_retries=0,
+    request_timeout=float(os.getenv("GEMINI_REQUEST_TIMEOUT", "90")),
 )

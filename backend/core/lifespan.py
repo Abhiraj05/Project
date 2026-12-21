@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from cache.redis_client import connect_to_redis, close_redis_connection
 from mcp_integration.runtime import mcp_runtime
+from observability.lifecycle import startup_observability, shutdown_observability
 import logging
 
 logger = logging.getLogger(__name__)
@@ -12,6 +13,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await connect_to_redis()
+    await startup_observability()
     try:
         try:
             await mcp_runtime.start()
@@ -22,4 +24,7 @@ async def lifespan(app: FastAPI):
         try:
             await mcp_runtime.close()
         finally:
-            await close_redis_connection()
+            try:
+                await close_redis_connection()
+            finally:
+                await shutdown_observability()
