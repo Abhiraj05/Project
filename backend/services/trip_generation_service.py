@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import time
 from datetime import datetime
 from sql.models.trip_plan_model import CustomTripPlan
 from schemas.trip_plan_schema import TripPlanCreate
@@ -5,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from services.llm_services import Generate_Trip_Service
 from observability.tracing import observation, record_score, update_observation
 from observability.config import settings as observability_settings
+
+logger = logging.getLogger(__name__)
 
 class Trip_Generation_Service:
     async def generate_trip(trip_plan_data: TripPlanCreate, current_user, db: AsyncSession):
@@ -27,9 +32,35 @@ class Trip_Generation_Service:
         ) as trace:
             with observation("request_validation", metadata={"validator": "TripPlanCreate"}) as request_span:
                 update_observation(request_span, output={"status": "passed"})
+            
+            # DIAGNOSTIC: Track total request time
+            request_start = time.monotonic()
             try:
                 itinerary = await Generate_Trip_Service.generate_trip(trip_plan_data.model_dump())
+            except asyncio.CancelledError:
+                request_duration = time.monotonic() - request_start
+                logger.error(
+                    "DIAGNOSTIC: Trip generation cancelled at root | "
+                    "request_id=%s duration=%.2fs",
+                    request_id_context.get(),
+                    request_duration,
+                )
+                record_score(
+                    trace,
+                    name="generation_success",
+                    value=0.0,
+                    comment="CancelledError",
+                )
+                raise
             except Exception as exc:
+                request_duration = time.monotonic() - request_start
+                logger.error(
+                    "DIAGNOSTIC: Trip generation failed | "
+                    "request_id=%s exception=%s duration=%.2fs",
+                    request_id_context.get(),
+                    type(exc).__name__,
+                    request_duration,
+                )
                 record_score(
                     trace,
                     name="generation_success",
@@ -37,6 +68,14 @@ class Trip_Generation_Service:
                     comment=type(exc).__name__,
                 )
                 raise
+            finally:
+                request_duration = time.monotonic() - request_start
+                logger.info(
+                    "DIAGNOSTIC: Trip generation completed | "
+                    "request_id=%s duration=%.2fs",
+                    request_id_context.get(),
+                    request_duration,
+                )
             record_score(trace, name="generation_success", value=1.0)
             record_score(
                 trace,
@@ -53,7 +92,7 @@ class Trip_Generation_Service:
                 db_generate_trip = CustomTripPlan(
                     user_id=current_user.id,
                     created_at=datetime.now(),
-                    **trip_plan_data.model_dump(exclude={"origin"}),
+                    **trip_plan_data.model_dump(exclude={"origin", "guest_nationality"}),
                 )
 
                 try:

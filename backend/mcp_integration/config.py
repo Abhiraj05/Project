@@ -35,6 +35,9 @@ class MCPSettings:
     max_research_rounds: int = _bounded_int(
         "TRIP_MAX_RESEARCH_ROUNDS", 2, minimum=1, maximum=2
     )
+    activity_search_concurrency: int = _bounded_int(
+        "ACTIVITY_SEARCH_CONCURRENT", 3, minimum=1, maximum=5
+    )
     max_reallocation_cycles: int = _bounded_int(
         "TRIP_MAX_REALLOCATION_CYCLES", 1, minimum=0, maximum=1
     )

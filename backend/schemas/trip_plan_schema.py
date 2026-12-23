@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, Field, ConfigDict, model_validator, field_validator
 from datetime import date, timedelta
 from typing import Any, Literal
 
@@ -55,6 +55,17 @@ class TripPlanCreate(BaseModel):
     travel_interests: list[TravelInterest] = Field(
         default_factory=list
     )
+    guest_nationality: str | None = Field(default=None, min_length=2, max_length=2)
+
+    @field_validator("guest_nationality")
+    @classmethod
+    def validate_guest_nationality(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = value.strip().upper()
+        if not normalized.isalpha():
+            raise ValueError("Guest nationality must be an ISO alpha-2 country code")
+        return normalized
 
     @model_validator(mode="after")
     def validate_dates(self):
@@ -92,6 +103,10 @@ class TripCostBreakdown(BaseModel):
     activities: float = Field(ge=0)
 
 
+# Provenance levels used for cost-breakdown categories and priced activities.
+PriceStatus = Literal["verified", "estimated", "unavailable"]
+
+
 # Describes one planned activity within a trip day.
 class TripActivity(BaseModel):
     provider_id: str | None = Field(default=None, max_length=512)
@@ -99,6 +114,10 @@ class TripActivity(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
     estimated_cost: float = Field(default=0, ge=0)
+    price_status: PriceStatus = "unavailable"
+    source_amount: float | None = Field(default=None, ge=0)
+    source_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    amount_unit_type: Literal["PAX", "SERVICE"] | None = None
 
 
 # Groups the date, title, and activities for one day in an itinerary.
@@ -106,7 +125,7 @@ class TripDay(BaseModel):
     day_number: int = Field(ge=1, le=31)
     date: date
     title: str = Field(min_length=1, max_length=120)
-    activities: list[TripActivity] = Field(min_length=1, max_length=1)
+    activities: list[TripActivity] = Field(default_factory=list, max_length=1)
 
 
 # Defines the generated trip itinerary and its estimated costs and details.
@@ -126,26 +145,38 @@ class CustomTripItinerary(BaseModel):
         default_factory=list, max_length=1
     )
     restaurant_recommendations: list[PlaceRecommendation] = Field(
-        default_factory=list, max_length=1
+        default_factory=list, max_length=3
     )
     days: list[TripDay] = Field(min_length=1, max_length=31)
     practical_tips: list[str] = Field(default_factory=list, max_length=8)
     budget_status: Literal["within_budget", "over_budget", "incomplete"] = "incomplete"
     data_limitations: list[str] = Field(default_factory=list, max_length=8)
+    cost_provenance: dict[str, PriceStatus] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_itinerary_dates(self):
         if self.return_date <= self.departure_date:
-            raise ValueError("Return date must be after departure date")
+            raise ValueError(
+                f"return_date {self.return_date.isoformat()} must be after "
+                f"departure_date {self.departure_date.isoformat()}"
+            )
 
         expected_day_count = (self.return_date - self.departure_date).days + 1
         if len(self.days) != expected_day_count:
-            raise ValueError("Itinerary must include exactly one day for each trip date")
+            raise ValueError(
+                f"Itinerary contains {len(self.days)} days; expected {expected_day_count} "
+                f"days for the inclusive range {self.departure_date.isoformat()} "
+                f"through {self.return_date.isoformat()}"
+            )
 
         for index, day in enumerate(self.days):
             expected_date = self.departure_date + timedelta(days=index)
             if day.day_number != index + 1 or day.date != expected_date:
-                raise ValueError("Itinerary days must be numbered and dated consecutively")
+                raise ValueError(
+                    f"Day at index {index} has day_number={day.day_number} and "
+                    f"date={day.date.isoformat()}; expected day_number={index + 1} "
+                    f"and date={expected_date.isoformat()}"
+                )
 
         self.estimated_total_cost = round(
             sum(self.cost_breakdown.model_dump().values()), 2

@@ -80,7 +80,7 @@ class LangfuseConfigTests(unittest.TestCase):
 class LangfuseTracingTests(unittest.TestCase):
     def test_span_capture_defaults_to_safe_summary_and_keeps_metadata(self):
         client = FakeLangfuse()
-        safe_settings = SimpleNamespace(capture_input=False, capture_output=False)
+        safe_settings = SimpleNamespace(capture_input=False, capture_output=False, environment="test")
         with patch.object(tracing, "get_langfuse", return_value=client), patch.object(
             tracing, "settings", safe_settings
         ):
@@ -116,6 +116,47 @@ class LangfuseTracingTests(unittest.TestCase):
         self.assertIn("[REDACTED_PHONE]", result["nested"][0]["message"])
         self.assertIn("2027-02-20", result["nested"][0]["message"])
 
+    def test_sanitizer_redacts_token_aliases_credentials_and_personal_fields(self):
+        secret_values = [
+            "synthetic-x-auth-token", "synthetic-auth-token", "synthetic-access-token",
+            "synthetic-api-key", "synthetic-password", "synthetic-secret",
+            "synthetic-cookie", "synthetic-credential", "synthetic-free-text-token",
+            "synthetic-authorization", "synthetic-free-text-cookie",
+            "synthetic-free-text-credential",
+        ]
+        result = sanitize({
+            "nested": [{
+                "X-Auth-Token": secret_values[0],
+                "auth_token": secret_values[1],
+                "accessToken": secret_values[2],
+                "Api-Key": secret_values[3],
+                "Password": secret_values[4],
+                "clientSecret": secret_values[5],
+                "set-cookie": secret_values[6],
+                "providerCredential": secret_values[7],
+                "name": "synthetic-person-name",
+                "postalAddress": "synthetic-postal-address",
+                "dateOfBirth": "synthetic-date-of-birth",
+                "tool_name": "search_flights",
+                "details": (
+                    f"api_key={secret_values[3]} token='{secret_values[8]}' "
+                    f"password: {secret_values[4]} secret=\"{secret_values[5]}\" "
+                    f"Authorization: Bearer {secret_values[9]} "
+                    f"cookie={secret_values[10]} credential={secret_values[11]}"
+                ),
+            }],
+        })
+        nested = result["nested"][0]
+        for field in (
+            "X-Auth-Token", "auth_token", "accessToken", "Api-Key", "Password",
+            "clientSecret", "set-cookie", "providerCredential", "name",
+            "postalAddress", "dateOfBirth",
+        ):
+            self.assertTrue(nested[field] == "[REDACTED]")
+        self.assertTrue(nested["tool_name"] == "search_flights")
+        self.assertTrue("[REDACTED_SECRET]" in nested["details"])
+        self.assertFalse(any(value in repr(result) for value in secret_values))
+
     def test_generation_records_only_real_usage_metadata(self):
         fake = FakeObservation()
         response = SimpleNamespace(
@@ -124,7 +165,7 @@ class LangfuseTracingTests(unittest.TestCase):
             usage_metadata={"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
             response_metadata={"finish_reason": "STOP"},
         )
-        with patch.object(tracing, "settings", SimpleNamespace(capture_output=True, capture_input=True)):
+        with patch.object(tracing, "settings", SimpleNamespace(capture_output=True, capture_input=True, environment="test")):
             tracing.record_generation_result(fake, response)
 
         update = fake.updates[0]
@@ -134,7 +175,7 @@ class LangfuseTracingTests(unittest.TestCase):
 
     def test_missing_usage_is_marked_unavailable_without_fake_counts(self):
         fake = FakeObservation()
-        with patch.object(tracing, "settings", SimpleNamespace(capture_output=False, capture_input=False)):
+        with patch.object(tracing, "settings", SimpleNamespace(capture_output=False, capture_input=False, environment="test")):
             tracing.record_generation_result(fake, SimpleNamespace(content="ok"))
         self.assertTrue(fake.updates[0]["metadata"]["usage_available"] is False)
         self.assertNotIn("usage_details", fake.updates[0])

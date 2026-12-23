@@ -125,8 +125,18 @@ export default function Profile() {
         setFormData({
           fullname: user.fullname ?? user.name ?? "",
           email: user.email ?? "",
-          travel_style: user.travel_style ?? "Adventure",
-          budget: user.budget ?? "Budget",
+          travel_style:
+            travelStyles.find(
+              (style) =>
+                style.toLowerCase().replace("_", "-") ===
+                String(user.travel_style ?? "").toLowerCase().replace("_", "-"),
+            ) ?? "Adventure",
+          budget:
+            budgets.find(
+              (option) =>
+                option.toLowerCase().replace("_", "-") ===
+                String(user.budget ?? "").toLowerCase().replace("_", "-"),
+            ) ?? "Budget",
         });
 
         setSelectedPreferences(

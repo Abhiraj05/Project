@@ -23,7 +23,7 @@ REQUIRED_SEARCH_POLICY = {
         "expected_keys": {"results", "features", "places", "restaurants"},
     },
     "activities": {
-        "tool": "search_daily_activities", "provider": "nuitee", "mandatory": True,
+        "tool": "search_daily_activities", "provider": "hotelbeds", "mandatory": True,
         "expected_keys": {"tours", "activities", "results", "experiences", "data", "offers"},
     },
 }
@@ -41,6 +41,10 @@ _FAILURE_MESSAGES = {
     "TIMEOUT": "The required provider search timed out.",
     "INVALID_RESPONSE": "The provider returned a malformed or unusable response.",
     "UNAVAILABLE": "The required provider is temporarily unavailable.",
+    "PROVIDER_ERROR": "The provider returned an error.",
+    "INVALID_ARGUMENTS": "The search arguments were invalid.",
+    "ACCOUNT_PERMISSION_DENIED": "The provider account does not have permission for this search.",
+    "RATE_LIMITED": "The provider rate limit was reached.",
 }
 
 
@@ -85,11 +89,28 @@ def _failure_status(row: dict[str, Any]) -> str | None:
         return "TOOL_ERROR"
     if status == "unavailable":
         category = str(row.get("error_category", "")).casefold()
+        if any(term in category for term in (
+            "unsupported_destination", "destination_not_found", "destination_ambiguous",
+            "destination_country_unresolved", "invalid_request_arguments",
+        )):
+            return "INVALID_ARGUMENTS"
+        if any(term in category for term in (
+            "invalid_response", "malformed", "catalogue_invalid",
+        )):
+            return "INVALID_RESPONSE"
+        if any(term in category for term in (
+            "accountpermission", "permissiondenied", "403", "authentication_failure",
+        )):
+            return "ACCOUNT_PERMISSION_DENIED"
+        if "ratelimit" in category or "429" in category:
+            return "RATE_LIMITED"
+        if any(word in category for word in ("invalid_argument", "validation")):
+            return "INVALID_ARGUMENTS"
         if "timeout" in category:
             return "TIMEOUT"
         if any(word in category for word in ("connection", "unavailable", "network")):
             return "UNAVAILABLE"
-        return "TOOL_ERROR"
+        return "PROVIDER_ERROR"
     return None
 
 
@@ -105,11 +126,15 @@ def classify_provider_search(row: dict[str, Any], expected_keys: set[str]) -> tu
     if isinstance(data, dict) and str(data.get("status", "")).casefold() == "error":
         category = str(data.get("error_category", "provider_error"))
         normalized_category = category.casefold()
+        if "accountpermission" in normalized_category or "403" in normalized_category:
+            return "ACCOUNT_PERMISSION_DENIED", 0, category
+        if "ratelimit" in normalized_category or "429" in normalized_category:
+            return "RATE_LIMITED", 0, category
         if "timeout" in normalized_category:
             return "TIMEOUT", 0, category
         if any(word in normalized_category for word in ("connection", "unavailable", "network")):
             return "UNAVAILABLE", 0, category
-        return "TOOL_ERROR", 0, category
+        return "PROVIDER_ERROR", 0, category
     if isinstance(data, dict) and any(key in data for key in ("error", "errors")):
         return "TOOL_ERROR", 0, "provider_error_response"
 
@@ -157,6 +182,7 @@ def _outcome(
 
 def required_search_outcomes(
     rows: list[dict[str, Any]], requested_dates: list[date],
+    activity_dates: list[date] | None = None,
 ) -> list[dict[str, Any]]:
     """Return one mandatory outcome per search and one per requested activity date."""
     outcomes: list[dict[str, Any]] = []
@@ -199,12 +225,16 @@ def required_search_outcomes(
 
     daily_rows: list[dict[str, Any]] = []
     daily_calls = candidates(lambda row: row.get("tool") == "search_daily_activities")
+    successful_range_search = False
     for row in daily_calls:
         payload = _decode(row.get("result"))
         if isinstance(payload, dict) and isinstance(payload.get("daily_activity_results"), list):
             daily_rows.extend(item for item in payload["daily_activity_results"] if isinstance(item, dict))
+            successful_range_search = successful_range_search or (
+                row.get("status") == "success" and payload.get("provider_status") == "SUCCESS"
+            )
 
-    for trip_day in requested_dates:
+    for trip_day in (requested_dates if activity_dates is None else activity_dates):
         day = trip_day.isoformat()
         matching_days = [item for item in daily_rows if str(item.get("date", "")) == day]
         # A malformed aggregate call is an invalid result for every absent requested date.
@@ -214,26 +244,46 @@ def required_search_outcomes(
             day_result = item.get("result")
             if day_status in {"unavailable", "no_results", "empty"}:
                 category = item.get("error_category") or "activity_search_unavailable"
-                kind = "NO_RESULTS" if day_status in {"no_results", "empty"} else "TIMEOUT" if "timeout" in str(category).casefold() else (
-                    "UNAVAILABLE" if any(term in str(category).casefold() for term in ("connection", "unavailable", "network")) else "TOOL_ERROR"
+                category_text = str(category).casefold()
+                kind = "NO_RESULTS" if day_status in {"no_results", "empty"} else (
+                    "INVALID_ARGUMENTS" if any(term in category_text for term in (
+                        "unsupported_destination", "destination_not_found", "destination_ambiguous",
+                        "destination_country_unresolved", "invalid_request_arguments",
+                    ))
+                    else "INVALID_RESPONSE" if any(term in category_text for term in (
+                        "invalid_response", "malformed", "catalogue_invalid",
+                    ))
+                    else "ACCOUNT_PERMISSION_DENIED" if any(term in category_text for term in (
+                        "accountpermission", "403", "authentication_failure",
+                    ))
+                    else "RATE_LIMITED" if "ratelimit" in category_text or "429" in category_text
+                    else "TIMEOUT" if "timeout" in category_text
+                    else "UNAVAILABLE" if any(term in category_text for term in ("connection", "unavailable", "network"))
+                    else "PROVIDER_ERROR"
                 )
                 day_results.append((kind, 0, None if kind == "NO_RESULTS" else category))
             else:
                 day_results.append(classify_provider_search({
-                    "tool": "nuitee__search_experience_tours", "status": "success", "result": day_result,
+                    "tool": "search_daily_activities", "status": "success", "result": day_result,
                 }, REQUIRED_SEARCH_POLICY["activities"]["expected_keys"]))
         selected = next((result for result in day_results if result[0] == "SUCCESS"), None)
         if selected is None and day_results:
             selected = day_results[-1]
+        optional_empty_date = (
+            successful_range_search
+            and (not matching_days or selected is not None and selected[0] == "NO_RESULTS")
+        )
         if not matching_days and daily_calls:
             aggregate = classify_provider_search(daily_calls[-1], {"daily_activity_results"})
-            if aggregate[0] in {"TIMEOUT", "UNAVAILABLE", "TOOL_ERROR"}:
+            if aggregate[0] in {"TIMEOUT", "UNAVAILABLE", "TOOL_ERROR"} and not successful_range_search:
                 selected = aggregate
+            elif successful_range_search:
+                selected = ("NO_RESULTS", 0, "no_operational_activities_for_date")
             else:
                 selected = ("INVALID_RESPONSE", 0, "requested_activity_date_missing")
         entry = _outcome(
             search="activity", tool=REQUIRED_SEARCH_POLICY["activities"]["tool"], provider=REQUIRED_SEARCH_POLICY["activities"]["provider"],
-            result=selected, day=day,
+            result=selected, day=day, mandatory=not optional_empty_date,
         )
         outcomes.append(entry)
 
@@ -246,6 +296,10 @@ def required_search_failure_status(outcomes: list[dict[str, Any]]) -> int:
         return 504
     if "UNAVAILABLE" in statuses:
         return 503
-    if "TOOL_ERROR" in statuses or "INVALID_RESPONSE" in statuses:
+    if "ACCOUNT_PERMISSION_DENIED" in statuses:
+        return 403
+    if "RATE_LIMITED" in statuses:
+        return 429
+    if "PROVIDER_ERROR" in statuses or "TOOL_ERROR" in statuses or "INVALID_RESPONSE" in statuses:
         return 502
     return 422

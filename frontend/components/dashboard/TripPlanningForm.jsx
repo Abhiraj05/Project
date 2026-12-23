@@ -55,18 +55,19 @@ export default function TripPlanningForm({
       <form onSubmit={onSubmit} className="space-y-5 p-5">
         <div>
           <label
-            htmlFor="planner-origin"
+            htmlFor="planner-departure-location"
             className="text-sm font-medium text-slate-200"
           >
-            Starting location
+            Departure location
           </label>
           <input
-            id="planner-origin"
+            id="planner-departure-location"
             type="text"
-            value={form.origin}
-            onChange={(event) => updateField("origin", event.target.value)}
-            placeholder="e.g. Mumbai, India"
-            minLength={2}
+            value={form.departureLocation}
+            onChange={(event) =>
+              updateField("departureLocation", event.target.value)
+            }
+            placeholder="e.g. Bengaluru, India"
             required
             className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-3 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
           />
@@ -144,7 +145,6 @@ export default function TripPlanningForm({
                 id="planner-budget"
                 type="number"
                 min="10000"
-                step="1"
                 value={form.budget}
                 onChange={(event) => updateField("budget", event.target.value)}
                 placeholder="25000"
@@ -175,6 +175,28 @@ export default function TripPlanningForm({
               )}
             </select>
           </div>
+        </div>
+
+        <div>
+          <label
+            htmlFor="planner-guest-nationality"
+            className="text-sm font-medium text-slate-200"
+          >
+            Guest nationality for hotel rates (optional)
+          </label>
+          <input
+            id="planner-guest-nationality"
+            type="text"
+            autoComplete="country"
+            maxLength={2}
+            value={form.guestNationality || ""}
+            onChange={(event) => updateField("guestNationality", event.target.value.toUpperCase())}
+            placeholder="ISO code, e.g. IN"
+            className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-3 text-sm uppercase text-white outline-none transition placeholder:text-slate-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+          />
+          <p className="mt-1 text-xs text-slate-500">
+            Nuitee requires the traveller&apos;s actual two-letter country code to quote rates.
+          </p>
         </div>
 
         <div>

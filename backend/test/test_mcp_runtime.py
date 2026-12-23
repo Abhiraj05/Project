@@ -51,6 +51,7 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
         adapter = FakeAdapter(
             None,
             tools=[
+                fake_tool("search_airports"),
                 fake_tool("search_flights"),
                 fake_tool("search_hotels"),
                 fake_tool("search_restaurants"),
@@ -58,16 +59,18 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         runtime = MCPRuntime()
-        server = runtime_module.MCPServerConfig("ignav", "URL", "KEY", "X-Key", frozenset({"search_flights", "search_hotels", "search_restaurants"}))
+        server = runtime_module.MCPServerConfig("ignav", "URL", "KEY", "X-Key", frozenset({"search_airports", "search_flights", "search_hotels", "search_restaurants"}))
         with patch.object(runtime_module, "configured_servers", return_value=(server,)), patch.object(
             runtime_module, "MCPAdapter", return_value=adapter
         ), patch.dict(runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}), patch.object(
             runtime_module.hotelbeds_activities, "start", new=AsyncMock()
-        ), patch.object(runtime_module.hotelbeds_activities, "get_tools", return_value=[]):
+        ), patch.object(runtime_module.hotelbeds_activities, "get_tools", return_value=[]), patch.object(
+            runtime_module.nuitee_hotel_rates, "get_tool", return_value=None
+        ):
             first = await runtime.get_tools()
             second = await runtime.get_tools()
             self.assertEqual([tool.name for tool in first], [
-                "ignav__search_flights", "ignav__search_hotels", "ignav__search_restaurants"
+                "ignav__search_airports", "ignav__search_flights", "ignav__search_hotels", "ignav__search_restaurants"
             ])
             self.assertEqual([tool.name for tool in second], [tool.name for tool in first])
             self.assertTrue(adapter.entered)
@@ -90,7 +93,7 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}
         ), patch.object(runtime_module.hotelbeds_activities, "start", new=AsyncMock()), patch.object(
             runtime_module.hotelbeds_activities, "get_tools", return_value=[]
-        ):
+        ), patch.object(runtime_module.nuitee_hotel_rates, "get_tool", return_value=None):
             with self.assertRaises(ConnectionError):
                 await runtime.start()
         self.assertEqual(runtime._adapters, {})
@@ -110,7 +113,7 @@ class MCPRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime_module._CLIENT_FACTORIES, {"ignav": lambda: object()}
         ), patch.object(runtime_module.hotelbeds_activities, "start", new=AsyncMock()), patch.object(
             runtime_module.hotelbeds_activities, "get_tools", return_value=[]
-        ):
+        ), patch.object(runtime_module.nuitee_hotel_rates, "get_tool", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "no allowed read-only tools"):
                 await runtime.start()
         self.assertTrue(adapter.closed)

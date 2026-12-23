@@ -42,6 +42,15 @@ class TripBudgetTests(unittest.TestCase):
         self.assertEqual(allocation.total_allocated_inr, 50000)
         self.assertEqual(len(allocation.daily_activities), 2)
 
+    def test_accepts_daily_allocations_below_category_allocations(self):
+        data = allocation_data()
+        data["food_inr"] = 6000
+        data["other_inr"] = 14000
+        allocation = validate_budget_allocation(data, self.trip)
+        self.assertLess(
+            sum(row.amount_inr for row in allocation.daily_food), allocation.food_inr
+        )
+
     def test_rejects_allocation_over_total(self):
         data = allocation_data()
         data["other_inr"] = 15001
@@ -58,11 +67,19 @@ class TripBudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetAllocationError):
             validate_budget_allocation(data, self.trip)
 
-    def test_rejects_daily_mismatch_or_daily_sum_over_category(self):
+    def test_rejects_daily_date_mismatch(self):
         data = allocation_data()
         data["daily_food"][1]["date"] = "2027-04-03"
         with self.assertRaises(BudgetAllocationError):
             validate_budget_allocation(data, self.trip)
+
+    def test_rejects_daily_food_sum_over_category(self):
+        data = allocation_data()
+        data["daily_food"][0]["amount_inr"] = 5001
+        with self.assertRaises(BudgetAllocationError):
+            validate_budget_allocation(data, self.trip)
+
+    def test_rejects_daily_activity_sum_over_category(self):
         data = allocation_data()
         data["daily_activities"][0]["amount_inr"] = 6000
         with self.assertRaises(BudgetAllocationError):

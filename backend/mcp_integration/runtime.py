@@ -17,6 +17,7 @@ from langchain_core.tools import StructuredTool
 from cache.redis_client import get_redis_client
 from mcp_integration.config import settings
 from observability.tracing import observation, update_observation
+from observability.sanitization import sanitize
 from mcp_integration.execution import (
     _is_transient,
     _retry_after_seconds,
@@ -28,6 +29,12 @@ from mcp_integration.geoapify_mcp_client import _create_client as _create_geoapi
 from mcp_integration.hotelbeds_client import hotelbeds_activities
 from mcp_integration.ignav_mcp_client import _create_client as _create_ignav_client
 from mcp_integration.nuitee_mcp_client import _create_client as _create_nuitee_client
+from mcp_integration.nuitee_rates import nuitee_hotel_rates
+from mcp_integration.schema_validation import (
+    schema_properties,
+    validate_country_code,
+    validate_tool_arguments,
+)
 
 logger = logging.getLogger(__name__)
 _CLIENT_FACTORIES = {
@@ -169,6 +176,28 @@ def _best_single_result(items: list[Any]) -> list[Any]:
     return items[:1]
 
 
+def _best_verified_flight_result(items: list[Any]) -> list[Any]:
+    """Prefer a verified IGNAV fare before applying the one-itinerary cap."""
+    verified: list[tuple[float, str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        price = item.get("price")
+        if not isinstance(price, dict) or str(price.get("status", "")).casefold() != "verified":
+            continue
+        amount = price.get("amount")
+        currency = price.get("currency")
+        if (isinstance(amount, bool) or not isinstance(amount, (int, float))
+                or amount <= 0 or not isinstance(currency, str) or len(currency) != 3):
+            continue
+        verified.append((float(amount), currency.upper(), item))
+    if not verified:
+        return _best_single_result(items)
+    currency = verified[0][1]
+    comparable = [row for row in verified if row[1] == currency]
+    return [min(comparable, key=lambda row: row[0])[2]]
+
+
 def _cap_result_lists(value: Any, key: str | None = None) -> Any:
     """Keep one result per recommendation collection, preserving nested trip data."""
     if isinstance(value, dict):
@@ -196,7 +225,8 @@ _ACTIVITY_FIELDS = (
 _HOTEL_FIELDS = (
     "id", "code", "name", "title", "address", "city", "country", "rating",
     "stars", "price", "currency", "amount", "total", "room", "occupancy",
-    "checkin", "checkout", "rate", "tax", "availability", "status",
+    "checkin", "checkout", "rate", "tax", "availability", "status", "board",
+    "offer", "cancellation", "refundable", "adult", "child", "mappedroom",
 )
 _PLACE_FIELDS = (
     "id", "name", "address", "city", "country", "lat", "lon", "latitude",
@@ -204,7 +234,9 @@ _PLACE_FIELDS = (
 )
 
 
-def _project_result_fields(value: Any, fields: tuple[str, ...], depth: int = 0) -> Any:
+def _project_result_fields(
+    value: Any, fields: tuple[str, ...], depth: int = 0, max_items: int = 3, *, preserve_hotel_rates: bool = False
+) -> Any:
     """Drop provider fields the itinerary cannot use and bound nested payloads."""
     if depth > 8:
         return None
@@ -216,22 +248,74 @@ def _project_result_fields(value: Any, fields: tuple[str, ...], depth: int = 0) 
             wrapper = normalized in {"data", "result", "results", "response", "features"}
             if not relevant and not wrapper and not isinstance(child, (dict, list)):
                 continue
-            compact = _project_result_fields(child, fields, depth + 1)
+            compact = _project_result_fields(child, fields, depth + 1, max_items, preserve_hotel_rates=preserve_hotel_rates)
             if compact not in (None, {}, []):
                 projected[key] = compact
         return projected
     if isinstance(value, list):
-        source = _best_single_result(value) if depth == 0 else value[:3]
-        return [item for child in source if (item := _project_result_fields(child, fields, depth + 1)) not in (None, {}, [])]
+        # For hotel rate searches, preserve all hotel rates (each hotel keeps its own rate)
+        # For other searches, select best single result at top level
+        if preserve_hotel_rates:
+            source = value[:max_items]
+        else:
+            source = _best_single_result(value) if depth == 0 else value[:max_items]
+        return [item for child in source if (item := _project_result_fields(child, fields, depth + 1, max_items, preserve_hotel_rates=preserve_hotel_rates)) not in (None, {}, [])]
     if isinstance(value, str):
         return value[:160]
     return value if isinstance(value, (int, float, bool)) or value is None else str(value)[:160]
+
+
+def _compact_activity_result(value: Any, depth: int = 0, key: str | None = None) -> Any:
+    """Keep a bounded, diverse set of Hotelbeds services with booking-relevant data."""
+    if depth > 9:
+        return None
+    if isinstance(value, dict):
+        compacted = {}
+        for field, child in value.items():
+            normalized = str(field).casefold()
+            if normalized in {"images", "media", "pictures", "photos"}:
+                continue
+            compact_child = _compact_activity_result(child, depth + 1, normalized)
+            if compact_child not in (None, {}, []):
+                compacted[field] = compact_child
+        return compacted
+    if isinstance(value, list):
+        if key in {"activities", "tours", "experiences"}:
+            selected = []
+            seen: set[str] = set()
+            for item in value:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content") if isinstance(item.get("content"), dict) else {}
+                identifier = next((
+                    item.get(field) or content.get(field)
+                    for field in ("activityCode", "activitycode", "serviceCode", "service_code", "id", "code")
+                    if item.get(field) or content.get(field)
+                ), None)
+                if identifier is not None:
+                    identity = str(identifier)
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                selected.append(_compact_activity_result(item, depth + 1))
+                if len(selected) >= 12:
+                    break
+            return selected
+        return [compact for child in value[:20]
+                if (compact := _compact_activity_result(child, depth + 1)) not in (None, {}, [])]
+    if isinstance(value, str):
+        return value[:400]
+    return value if isinstance(value, (int, float, bool)) or value is None else None
 
 
 def _compact_flight_result(value: Any, depth: int = 0, key: str | None = None) -> Any:
     """Retain one selected itinerary and its complete round-trip legs/segments."""
     if depth > 7:
         return None
+    # Once inside a selected itinerary's legs, preserve provider segment
+    # objects intact: field names vary and dropping unknown fields loses data.
+    if key in {"legs", "leg", "segments", "segment"}:
+        return value
     if isinstance(value, dict):
         compacted = {}
         for key, child in value.items():
@@ -244,11 +328,15 @@ def _compact_flight_result(value: Any, depth: int = 0, key: str | None = None) -
                 compacted[key] = compact_child
         return compacted
     if isinstance(value, list):
-        source = _best_single_result(value) if key is None or key in _RESULT_COLLECTION_KEYS else value
+        source = (
+            _best_verified_flight_result(value)
+            if key is None or key in _RESULT_COLLECTION_KEYS
+            else value
+        )
         items = [_compact_flight_result(child, depth + 1) for child in source]
         return [item for item in items if item not in (None, {}, [])]
     if isinstance(value, (str, int, float, bool)):
-        return value[:120] if isinstance(value, str) else value
+        return value
     return None
 
 
@@ -272,15 +360,20 @@ def _prepare_tool_content(tool_name: str, content: Any) -> Any:
                 continue
             try:
                 block_data = json.loads(text)
-                block_data = _cap_result_lists(block_data)
                 if tool_name.endswith("__search_flights"):
                     block_data = _compact_flight_result(block_data)
+                elif tool_name.endswith("__search_activities"):
+                    block_data = _compact_activity_result(block_data)
                 elif tool_name.endswith("__search_experience_tours"):
-                    block_data = _project_result_fields(block_data, _ACTIVITY_FIELDS)
+                    block_data = _project_result_fields(block_data, _ACTIVITY_FIELDS, max_items=20)
                 elif tool_name.endswith("__get_data_hotels") or tool_name.endswith("__get_public_price"):
-                    block_data = _project_result_fields(block_data, _HOTEL_FIELDS)
+                    block_data = _project_result_fields(block_data, _HOTEL_FIELDS, max_items=20)
+                elif tool_name.endswith("__search_hotel_rates"):
+                    block_data = _project_result_fields(block_data, _HOTEL_FIELDS, max_items=20, preserve_hotel_rates=True)
                 elif tool_name.endswith("__search_places") or tool_name.endswith("__geocode_address"):
-                    block_data = _project_result_fields(block_data, _PLACE_FIELDS)
+                    block_data = _project_result_fields(block_data, _PLACE_FIELDS, max_items=20)
+                else:
+                    block_data = _cap_result_lists(block_data)
                 compact_text = json.dumps(block_data, ensure_ascii=False, separators=(",", ":"))
             except (TypeError, ValueError):
                 compact_text = text[:180] + "..." if len(text) > 180 else text
@@ -296,15 +389,20 @@ def _prepare_tool_content(tool_name: str, content: Any) -> Any:
         return _cap_result_lists(content)
     if parsed is None:
         return _cap_result_lists(content)
-    parsed = _cap_result_lists(parsed)
     if tool_name.endswith("__search_flights"):
         parsed = _compact_flight_result(parsed)
+    elif tool_name.endswith("__search_activities"):
+        parsed = _compact_activity_result(parsed)
     elif tool_name.endswith("__search_experience_tours"):
-        parsed = _project_result_fields(parsed, _ACTIVITY_FIELDS)
+        parsed = _project_result_fields(parsed, _ACTIVITY_FIELDS, max_items=20)
     elif tool_name.endswith("__get_data_hotels") or tool_name.endswith("__get_public_price"):
-        parsed = _project_result_fields(parsed, _HOTEL_FIELDS)
+        parsed = _project_result_fields(parsed, _HOTEL_FIELDS, max_items=20)
+    elif tool_name.endswith("__search_hotel_rates"):
+        parsed = _project_result_fields(parsed, _HOTEL_FIELDS, max_items=20, preserve_hotel_rates=True)
     elif tool_name.endswith("__search_places") or tool_name.endswith("__geocode_address"):
-        parsed = _project_result_fields(parsed, _PLACE_FIELDS)
+        parsed = _project_result_fields(parsed, _PLACE_FIELDS, max_items=20)
+    else:
+        parsed = _cap_result_lists(parsed)
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -373,20 +471,43 @@ def normalize_mcp_result(result: Any) -> tuple[Any, Any]:
     return payload, artifact
 
 
-def _enforce_trip_search_limits(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Apply limits verified in the discovered provider schemas."""
+def _enforce_trip_search_limits(
+    tool_name: str, arguments: dict[str, Any], supported_fields: set[str] | None = None,
+) -> dict[str, Any]:
+    """Apply app defaults only to arguments exposed by the discovered schema."""
     bounded = dict(arguments)
+    supports = lambda name: supported_fields is None or name in supported_fields
     if tool_name == "ignav__search_flights":
-        bounded["max_results"] = 1
-        bounded["market"] = "IN"
+        bounded.pop("max_results", None)
+        if supports("market"):
+            bounded["market"] = "IN"
     elif tool_name in {
         "nuitee__get_data_hotels",
         "geoapify__search_places",
     }:
-        bounded["limit"] = 1
+        if supports("limit"):
+            bounded["limit"] = 20
+        if tool_name == "geoapify__search_places" and supports("lang"):
+            bounded["lang"] = "en"
     elif tool_name == "nuitee__search_experience_tours":
-        bounded["pagination[limit]"] = 1
+        if supports("pagination[limit]"):
+            bounded["pagination[limit]"] = 20
     return bounded
+
+
+def _schema_required_fields(schema: Any) -> list[str]:
+    """Return required argument names without logging the full provider schema."""
+    try:
+        definition = schema.model_json_schema() if hasattr(schema, "model_json_schema") else schema
+    except Exception:
+        return []
+    required = definition.get("required", []) if isinstance(definition, dict) else []
+    return sorted(str(name) for name in required) if isinstance(required, list) else []
+
+
+def _safe_error_message(value: Any) -> str:
+    """Use the shared sanitizer for provider exception text written to logs."""
+    return str(sanitize(str(value)))[:500]
 
 
 class MCPRuntime:
@@ -442,6 +563,18 @@ class MCPRuntime:
                 logger.warning(
                     "Hotelbeds initialization failed; other providers remain available",
                     extra={"provider": "hotelbeds", "error_category": type(exc).__name__},
+                )
+
+            try:
+                rates_tool = nuitee_hotel_rates.get_tool()
+                if rates_tool is not None:
+                    await nuitee_hotel_rates.start()
+                    self._tools.append(self._guard_tool(rates_tool, "nuitee"))
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Nuitee hotel rates initialization failed; metadata tools remain available",
+                    extra={"provider": "nuitee", "error_category": type(exc).__name__},
                 )
 
             if not self._tools:
@@ -518,6 +651,7 @@ class MCPRuntime:
             with suppress(Exception):
                 await adapter.__aexit__(None, None, None)
         await hotelbeds_activities.close()
+        await nuitee_hotel_rates.close()
 
     async def get_tools(self) -> list[StructuredTool]:
         try:
@@ -550,8 +684,20 @@ class MCPRuntime:
             raise ValueError(f"MCP tool {name!r} is not available")
         server_name, source = source_entry
 
-        input_model = source.get_input_schema()
-        validated = input_model.model_validate(arguments).model_dump(exclude_unset=True)
+        input_schema = source.get_input_schema()
+        logger.info(
+            "MCP input schema discovered",
+            extra={
+                "request_id": request_id_context.get(),
+                "mcp_server": server_name,
+                "mcp_tool": name,
+                "schema_type": type(input_schema).__name__,
+                "schema_module": type(input_schema).__module__,
+            },
+        )
+        if name.endswith("__get_data_hotels") and "countryCode" in arguments:
+            validate_country_code(arguments["countryCode"])
+        validated = validate_tool_arguments(input_schema, arguments)
 
         tool_name = source.name
         if tool_name in SIDE_EFFECT_TOOLS:
@@ -595,7 +741,28 @@ class MCPRuntime:
         self._source_tools[qualified_name] = (server_name, tool)
 
         async def guarded_call(**arguments: Any) -> tuple[Any, Any]:
-            arguments = _enforce_trip_search_limits(qualified_name, arguments)
+            input_schema = getattr(tool, "get_input_schema", None)
+            input_schema = input_schema() if callable(input_schema) else getattr(tool, "args_schema", None)
+            arguments = _enforce_trip_search_limits(
+                qualified_name,
+                arguments,
+                schema_properties(input_schema),
+            )
+            is_ignav_flight = qualified_name.endswith("__search_flights")
+            execution_phase = "schema_validation"
+            if is_ignav_flight:
+                logger.info(
+                    "IGNAV flight tool schema and effective arguments",
+                    extra={
+                        "request_id": request_id_context.get(),
+                        "mcp_server": server_name,
+                        "mcp_tool": qualified_name,
+                        "execution_phase": execution_phase,
+                        "schema_properties": sorted(schema_properties(input_schema)),
+                        "schema_required_fields": _schema_required_fields(input_schema),
+                        "effective_arguments": sanitize(arguments),
+                    },
+                )
 
             async def invoke() -> Any:
                 return await tool.coroutine(**arguments)
@@ -615,12 +782,24 @@ class MCPRuntime:
                             "retry_reason": error_category,
                         })
 
+                    execution_phase = "mcp_invocation"
+                    if is_ignav_flight:
+                        logger.info(
+                            "IGNAV flight MCP invocation started",
+                            extra={
+                                "request_id": request_id_context.get(),
+                                "mcp_server": server_name,
+                                "mcp_tool": qualified_name,
+                                "execution_phase": execution_phase,
+                            },
+                        )
                     result = await mcp_execution.execute(
                         tool_name=qualified_name,
                         operation=invoke,
                         retryable=retryable,
                         on_retry=record_retry,
                     )
+                    execution_phase = "response_normalization"
                     normalized_content, normalized_artifact = normalize_mcp_result(result)
                     traced_content = normalized_content
                     logger.info(
@@ -631,10 +810,12 @@ class MCPRuntime:
                             "mcp_tool": qualified_name,
                             "actual_result_type": type(result).__name__,
                             "response_content_type": type(normalized_content).__name__,
+                            "execution_phase": execution_phase,
                             "parsing_outcome": "normalized",
                             "mcp_is_error": bool(_mcp_attribute(result, "isError", "is_error")),
                         },
                     )
+                    execution_phase = "error_classification"
                     result_status: dict[str, Any] = {"status": "success"}
                     try:
                         parsed_status = json.loads(traced_content) if isinstance(traced_content, str) else traced_content
@@ -643,9 +824,31 @@ class MCPRuntime:
                                 "status": "error",
                                 "error_category": parsed_status.get("error_category", "provider_error"),
                                 "retry_count": parsed_status.get("retry_count", 0),
+                                "original_exception_type": parsed_status.get("original_exception_type"),
+                                "original_exception_message": parsed_status.get("original_exception_message"),
+                                "http_status": parsed_status.get("http_status"),
+                                "provider_error_code": parsed_status.get("provider_error_code"),
+                                "provider_error_message": parsed_status.get("provider_error_message"),
                             }
                     except (TypeError, ValueError):
                         result_status = {"status": "malformed_or_plain_text"}
+                    if is_ignav_flight:
+                        logger.info(
+                            "IGNAV flight tool result classified",
+                            extra={
+                                "request_id": request_id_context.get(),
+                                "mcp_server": server_name,
+                                "mcp_tool": qualified_name,
+                                "execution_phase": execution_phase,
+                                "status": result_status.get("status"),
+                                "error_category": result_status.get("error_category"),
+                                "original_exception_type": result_status.get("original_exception_type"),
+                                "original_exception_message": (
+                                    _safe_error_message(result_status.get("original_exception_message"))
+                                    if result_status.get("original_exception_message") else None
+                                ),
+                            },
+                        )
                     result_chars, result_list_counts = _tool_result_summary(traced_content)
                     update_observation(
                         tool_observation,
@@ -665,10 +868,23 @@ class MCPRuntime:
                         level="ERROR",
                         status_message=type(exc).__name__,
                     )
-                    logger.exception(
-                        "MCP guard invocation failed",
-                        extra={"mcp_server": server_name, "mcp_tool": qualified_name},
-                    )
+                    if is_ignav_flight:
+                        logger.error(
+                            "IGNAV flight tool phase failed",
+                            extra={
+                                "request_id": request_id_context.get(),
+                                "mcp_server": server_name,
+                                "mcp_tool": qualified_name,
+                                "execution_phase": execution_phase,
+                                "original_exception_type": type(exc).__name__,
+                                "original_exception_message": _safe_error_message(exc),
+                            },
+                        )
+                    else:
+                        logger.exception(
+                            "MCP guard invocation failed",
+                            extra={"mcp_server": server_name, "mcp_tool": qualified_name},
+                        )
                     raise
             content, artifact = normalized_content, normalized_artifact
             content = _prepare_tool_content(qualified_name, content)
