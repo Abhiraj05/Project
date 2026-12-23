@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+import traceback
 import uuid
 from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
@@ -18,6 +19,7 @@ from fastapi import HTTPException, status
 
 from cache.redis_client import get_redis_client
 from mcp_integration.config import settings
+from observability.sanitization import sanitize
 
 logger = logging.getLogger(__name__)
 request_id_context: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -77,6 +79,19 @@ return state
 
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
+    tool_content = getattr(exc, "tool_content", None)
+    if tool_content:
+        text = " ".join(
+            block.get("text", "") if isinstance(block, dict)
+            else getattr(block, "text", "") or str(block)
+            for block in tool_content
+        )
+        match = __import__("re").search(r"retry[- ]after[:= ]+(\d+(?:\.\d+)?)", text, __import__("re").I)
+        if match:
+            try:
+                return max(0.0, min(float(match.group(1)), settings.trip_timeout))
+            except (TypeError, ValueError):
+                pass
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", {})
     value = headers.get("Retry-After") if headers else None
@@ -104,6 +119,17 @@ def _is_transient(exc: BaseException) -> bool:
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
         return True
     status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code is None:
+        tool_content = getattr(exc, "tool_content", None)
+        text = " ".join(
+            block.get("text", "") if isinstance(block, dict)
+            else getattr(block, "text", "") or str(block)
+            for block in (tool_content or [])
+        )
+        if "429" in text or "rate limit" in text.casefold() or "too many requests" in text.casefold():
+            status_code = 429
+        if "403" in text or "permission" in text.casefold() or "not enabled" in text.casefold():
+            status_code = 403
     if status_code == 429 or (isinstance(status_code, int) and status_code >= 500):
         return True
     if status_code in (401, 403, 400, 404, 422):
@@ -119,6 +145,45 @@ def _is_transient(exc: BaseException) -> bool:
     )) or (
         module.startswith("httpx") and any(token in name for token in ("error", "exception"))
     )
+
+
+def _exception_text(exc: BaseException) -> str:
+    tool_content = getattr(exc, "tool_content", None)
+    if tool_content:
+        return " ".join(
+            block.get("text", "") if isinstance(block, dict)
+            else getattr(block, "text", "") or str(block)
+            for block in tool_content
+        ).strip()
+    return str(exc)
+
+
+def _provider_error_details(exc: BaseException) -> dict[str, Any]:
+    text = _exception_text(exc)
+    response = getattr(exc, "response", None)
+    http_status = getattr(response, "status_code", None)
+    if http_status is None:
+        import re
+        match = re.search(r"\b(403|429|[45]\d{2})\b", text)
+        if match:
+            http_status = int(match.group(1))
+    import re
+    code_match = re.search(r"(?:provider[_ ]?error[_ ]?code|error[_ ]?code|code)\s*[:=]\s*[\"']?([^,\s\"']+)", text, re.I)
+    provider_error_code = code_match.group(1) if code_match else None
+    lower = text.casefold()
+    if http_status == 403 or "not enabled" in lower or "permission" in lower:
+        category = "ACCOUNT_PERMISSION_DENIED"
+    elif http_status == 429 or "rate limit" in lower or "too many requests" in lower:
+        category = "RATE_LIMITED"
+    else:
+        category = type(exc).__name__
+    return {
+        "http_status": http_status,
+        "provider_error_code": provider_error_code,
+        "provider_error_category": category,
+        "provider_error_message": text[:500],
+        "provider_error_text": text[:1000],
+    }
 
 
 class MCPExecutionManager:
@@ -194,6 +259,34 @@ class MCPExecutionManager:
         request_id: str | None = None,
         on_retry: Callable[[int, str], None] | None = None,
     ) -> T | str:
+        existing_request_id = request_id_context.get()
+        context_token = None
+        if existing_request_id:
+            request_id = existing_request_id
+        else:
+            request_id = request_id or str(uuid.uuid4())
+            context_token = request_id_context.set(request_id)
+        try:
+            return await self._execute_with_request_id(
+                tool_name=tool_name,
+                operation=operation,
+                retryable=retryable,
+                request_id=request_id,
+                on_retry=on_retry,
+            )
+        finally:
+            if context_token is not None:
+                request_id_context.reset(context_token)
+
+    async def _execute_with_request_id(
+        self,
+        *,
+        tool_name: str,
+        operation: Callable[[], Awaitable[T]],
+        retryable: bool = True,
+        request_id: str | None = None,
+        on_retry: Callable[[int, str], None] | None = None,
+    ) -> T | str:
         request_id = request_id or request_id_context.get() or str(uuid.uuid4())
         token = str(uuid.uuid4())
         started = time.monotonic()
@@ -224,12 +317,13 @@ class MCPExecutionManager:
                         transient = _is_transient(exc)
                         circuit_state = "closed"
                         if isinstance(exc, (AttributeError, TypeError, KeyError)):
-                            logger.exception(
+                            logger.error(
                                 "MCP programming or response parsing error; retry disabled",
                                 extra={
                                     "request_id": request_id,
                                     "mcp_tool": tool_name,
                                     "error_category": type(exc).__name__,
+                                    "original_exception_message": str(sanitize(str(exc)))[:500],
                                 },
                             )
                             raise
@@ -268,13 +362,28 @@ class MCPExecutionManager:
                             request_id, tool_name, started, "failure", retries,
                             "transient" if transient else "tool_or_provider_error",
                         )
+                        provider_details = _provider_error_details(exc)
+                        logger.error(
+                            "MCP tool/provider failure",
+                            extra={
+                                "request_id": request_id,
+                                "mcp_tool": tool_name,
+                                "original_exception_type": type(exc).__name__,
+                                "original_exception_message": str(sanitize(str(exc)))[:500],
+                                **sanitize(provider_details),
+                            },
+                        )
                         message = {
                             "status": "error",
                             "tool": tool_name,
                             "error": "Travel provider request failed; no result was available.",
-                            "error_category": type(exc).__name__,
+                            "error_category": provider_details["provider_error_category"],
                             "retry_count": retries,
                             "request_id": request_id,
+                            "original_exception_type": type(exc).__name__,
+                            "original_exception_message": str(exc)[:500],
+                            **provider_details,
+                            "traceback": traceback.format_exc()[-4000:],
                         }
                         return json.dumps(message)
             finally:

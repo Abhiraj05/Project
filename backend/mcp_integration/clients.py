@@ -30,7 +30,7 @@ IGNAV_SERVER = MCPServerConfig(
     url_env="IGNAV_MCP_URL",
     key_env="IGNAV_API_KEY",
     header_name="X-Api-Key",
-    allowed_tools=frozenset({"search_flights", "search_hotels", "search_restaurants"}),
+    allowed_tools=frozenset({"search_airports", "search_flights", "search_hotels", "search_restaurants"}),
 )
 NUITEE_SERVER = MCPServerConfig(
     name="nuitee",

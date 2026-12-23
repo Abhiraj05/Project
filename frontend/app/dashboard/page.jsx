@@ -355,12 +355,13 @@ export default function DashboardPage() {
   const [trips, setTrips] = useState([]);
   const [notice, setNotice] = useState("");
   const [planningForm, setPlanningForm] = useState({
-    origin: "",
+    departureLocation: "",
     destination: "",
     startDate: "",
     endDate: "",
     budget: "",
     travelers: "1",
+    guestNationality: "",
     categories: ["Nature"],
   });
   const [planningFormError, setPlanningFormError] = useState("");
@@ -812,13 +813,14 @@ export default function DashboardPage() {
 
     const origin = planningForm.origin.trim();
     const destination = planningForm.destination.trim();
+    const departureLocation = planningForm.departureLocation.trim();
     const budget = Number(planningForm.budget);
     const startDate = planningForm.startDate;
     const endDate = planningForm.endDate;
     const travelers = Number(planningForm.travelers);
 
     if (
-      !origin ||
+      !departureLocation ||
       !destination ||
       !startDate ||
       !endDate ||
@@ -826,7 +828,7 @@ export default function DashboardPage() {
       budget < 10000
     ) {
       setPlanningFormError(
-        "Please enter your starting point, destination, dates, and a budget of at least ₹10,000.",
+        "Please complete your departure location, destination, dates, and a valid budget.",
       );
       return;
     }
@@ -853,60 +855,49 @@ export default function DashboardPage() {
       return;
     }
 
-    const userMessage = `Plan a trip from ${origin} to ${destination}, ${startDate} to ${endDate}, for ${travelers} traveler${travelers === 1 ? "" : "s"}.`;
-    setMessages((current) => [
-      ...current,
-      {
-        id: Date.now() + Math.random(),
-        role: "user",
-        type: "text",
-        text: userMessage,
-        time: "Just now",
-      },
-    ]);
-    setIsTyping(true);
+    const formattedBudget = budget.toLocaleString("en-IN");
 
+    const requestText = `Plan a trip from ${departureLocation} to ${destination}, ${startDate} to ${endDate}, for ${travelers} traveler(s), within ₹${formattedBudget} INR.`;
+    setMessages((current) => [...current, {
+      id: Date.now(), role: "user", type: "text", text: requestText, time: "Just now",
+    }]);
+    setIsTyping(true);
     try {
-      const plan = await requestTripPlan({
-        origin,
-        destination,
-        startDate,
-        endDate,
-        budget,
-        travelers,
-        categories: planningForm.categories,
-      });
-      setDetails({
-        origin,
-        destination,
-        startDate,
-        endDate,
-        duration: plan.duration,
-        budget,
-        travelers,
-        categories: plan.categories,
-      });
-      setActivePlan(plan);
-      setTrips((current) => [plan, ...current]);
-      setMessages((current) => [
-        ...current,
+      const token = localStorage.getItem("access_token");
+      const response = await axios.post(
+        `${process.env.NEXT_PUBLIC_API_URL}/trip/custom-trip-plan`,
         {
-          id: Date.now() + Math.random(),
-          role: "assistant",
-          type: "plan",
-          plan,
-          text: "Your personalized itinerary is ready. Review the proposal and request any changes before final approval.",
-          time: "Just now",
+          origin: departureLocation,
+          destination,
+          departure_date: startDate,
+          return_date: endDate,
+          total_budget: budget,
+          travelers,
+          guest_nationality: planningForm.guestNationality.trim().toUpperCase() || null,
+          travel_interests: planningForm.categories.map((category) => category.toLowerCase()),
         },
-      ]);
-      setNotice("Trip proposal generated and saved to your account.");
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+      );
+      const itinerary = response.data.itinerary;
+      const flights = itinerary.flight_information;
+      const flightText = flights.flight_options?.length
+        ? flights.flight_options.map((flight) => typeof flight === "string" ? flight : JSON.stringify(flight)).join("\n")
+        : "No flight options were returned.";
+      const daysText = itinerary.days.map((day) =>
+        `Day ${day.day_number} · ${day.date} · ${day.title}\n${day.activities.map((activity) => `• ${activity.time} ${activity.name}: ${activity.description} (₹${activity.estimated_cost})`).join("\n")}`,
+      ).join("\n\n");
+      appendAssistantMessage(
+        `${itinerary.summary}\n\nFlights (${flights.search_status}):\n${flightText}\n\nEstimated total: ₹${itinerary.estimated_total_cost} / ₹${itinerary.total_budget} INR\n\n${daysText}\n\nTips:\n${itinerary.practical_tips.map((tip) => `• ${tip}`).join("\n")}`,
+      );
     } catch (error) {
-      if ([401, 403].includes(error.response?.status)) {
-        localStorage.removeItem("access_token");
-        router.replace("/signin");
-      }
+      const detail = error.response?.data?.detail;
+      const structuredMessage = detail?.error?.message;
+      const structuredSummary = detail?.error?.summary;
       setPlanningFormError(
-        getApiErrorMessage(error, "Unable to generate your trip plan."),
+        typeof detail === "string"
+          ? detail
+          : [structuredMessage, structuredSummary].filter(Boolean).join(" ")
+            || "Trip planning failed. Check the server logs and try again."
       );
     } finally {
       setIsTyping(false);
@@ -951,12 +942,13 @@ export default function DashboardPage() {
     setActivePlan(null);
     setNotice("");
     setPlanningForm({
-      origin: "",
+      departureLocation: "",
       destination: "",
       startDate: "",
       endDate: "",
       budget: "",
       travelers: "1",
+      guestNationality: "",
       categories: ["Nature"],
     });
     setPlanningFormError("");

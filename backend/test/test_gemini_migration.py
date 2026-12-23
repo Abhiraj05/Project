@@ -41,16 +41,20 @@ class ProviderDependencyTests(unittest.TestCase):
         self.assertEqual(structured.call_args.kwargs, {"method": "json_schema"})
         self.assertEqual(schema["title"], "CustomTripItinerary")
 
-        def contains_removed_constraint(value):
+        def contains_unsupported_keyword(value):
             if isinstance(value, dict):
-                if {"maxItems", "minItems", "maxLength", "minLength", "$schema", "additionalProperties"} & value.keys():
+                if {"$schema", "additionalProperties"} & value.keys():
                     return True
-                return any(contains_removed_constraint(child) for child in value.values())
+                return any(contains_unsupported_keyword(child) for child in value.values())
             if isinstance(value, list):
-                return any(contains_removed_constraint(child) for child in value)
+                return any(contains_unsupported_keyword(child) for child in value)
             return False
 
-        self.assertFalse(contains_removed_constraint(schema))
+        self.assertFalse(contains_unsupported_keyword(schema))
+        self.assertNotIn("maxItems", schema["properties"]["days"])
+        self.assertEqual(schema["properties"]["days"]["minItems"], 1)
+        self.assertEqual(schema["$defs"]["TripDay"]["properties"]["activities"]["maxItems"], 1)
+        self.assertEqual(schema["$defs"]["TripDay"]["properties"]["day_number"]["maximum"], 31)
 
     def test_no_legacy_provider_packages_in_requirements(self):
         requirements_path = os.path.join(
@@ -103,6 +107,7 @@ class GeminiAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_trip_tools_are_bound_to_agent(self):
         tools = [
+            SimpleTool(name="ignav__search_airports"),
             SimpleTool(name="ignav__search_flights"),
             SimpleTool(name="nuitee__search_docs"),
         ]
@@ -114,6 +119,7 @@ class GeminiAgentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(result, fake_agent)
         bound_tools = bind_tools.call_args.args[0]
+        self.assertIn("ignav__search_airports", [tool.name for tool in bound_tools])
         self.assertIn("ignav__search_flights", [tool.name for tool in bound_tools])
         self.assertNotIn("nuitee__search_docs", [tool.name for tool in bound_tools])
         self.assertIn("search_daily_activities", [tool.name for tool in bound_tools])

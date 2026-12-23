@@ -42,7 +42,10 @@ def observation(
             "metadata": sanitize(metadata or {}),
         }
         if input is not None:
-            params["input"] = _payload(input, enabled=settings.capture_input)
+            params["input"] = _payload(
+                input,
+                enabled=settings.capture_input or settings.environment.casefold() == "development",
+            )
         if model:
             params["model"] = model
         if model_parameters:
@@ -80,10 +83,11 @@ def update_observation(observation_obj: Any, **values: Any) -> None:
     if observation_obj is None:
         return
     try:
+        development = settings.environment.casefold() == "development"
         if "input" in values:
-            values["input"] = _payload(values["input"], enabled=settings.capture_input)
+            values["input"] = _payload(values["input"], enabled=settings.capture_input or development)
         if "output" in values:
-            values["output"] = _payload(values["output"], enabled=settings.capture_output)
+            values["output"] = _payload(values["output"], enabled=settings.capture_output or development)
         if "metadata" in values:
             values["metadata"] = sanitize(values["metadata"])
         observation_obj.update(**values)
@@ -152,10 +156,22 @@ def record_generation_result(observation_obj: Any, response: Any) -> None:
             if isinstance(cached, (int, float)) and cached >= 0:
                 usage_details["input_cached"] = int(cached)
         response_metadata = getattr(response, "response_metadata", None)
+        candidate_finish_reason = None
+        if isinstance(response_metadata, dict):
+            candidate_finish_reason = (
+                response_metadata.get("candidate_finish_reason")
+                or response_metadata.get("finish_reason")
+            )
+            candidates = response_metadata.get("candidates")
+            if candidate_finish_reason is None and isinstance(candidates, list) and candidates:
+                first = candidates[0]
+                if isinstance(first, dict):
+                    candidate_finish_reason = first.get("finish_reason")
         metadata = {
             "usage_available": bool(usage_details),
             "finish_reason": response_metadata.get("finish_reason")
             if isinstance(response_metadata, dict) else None,
+            "candidate_finish_reason": candidate_finish_reason,
         }
         values: dict[str, Any] = {"output": _message_output(response), "metadata": metadata}
         if usage_details:

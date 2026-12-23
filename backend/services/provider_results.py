@@ -9,10 +9,10 @@ from typing import Any
 
 from schemas.provider_results import NormalizedProviderRecord, NormalizedProviderResult
 
-_ID_KEYS = {"id", "providerid", "provider_id", "placeid", "place_id", "hotelid", "hotel_id", "tourid", "tour_id", "flightid", "flight_id", "reference", "ref"}
+_ID_KEYS = {"id", "providerid", "provider_id", "placeid", "place_id", "hotelid", "hotel_id", "tourid", "tour_id", "flightid", "flight_id", "ignav_id", "ignavid", "reference", "ref"}
 _NAME_KEYS = {"name", "title", "hotelname", "hotel_name", "activityname", "activity_name", "restaurantname", "restaurant_name"}
 _LOCATION_KEYS = {"location", "address", "city", "cityname", "city_name", "destination", "country", "locality", "formatted"}
-_PRICE_KEYS = {"price", "amount", "fare", "total", "totalprice", "total_price", "value"}
+_PRICE_KEYS = {"price", "amount", "fare", "total", "totalprice", "total_price", "value", "retailrate", "retail_rate"}
 _CURRENCY_KEYS = {"currency", "currencycode", "currency_code"}
 
 
@@ -71,6 +71,9 @@ def _compact_detail(value: Any, depth: int = 0) -> Any:
 
 
 def _as_amount(value: Any) -> float | None:
+    if isinstance(value, list):
+        amounts = [_as_amount(item) for item in value]
+        return next((amount for amount in amounts if amount is not None), None)
     if isinstance(value, dict):
         value = _first_value(value, {"amount", "value", "total", "price", "fare"})
     if isinstance(value, bool) or value is None:
@@ -84,6 +87,23 @@ def _as_amount(value: Any) -> float | None:
     return number
 
 
+def _nested_currency(value: Any) -> Any:
+    if isinstance(value, dict):
+        direct = _first_value(value, _CURRENCY_KEYS)
+        if direct is not None:
+            return direct
+        for child in value.values():
+            currency = _nested_currency(child)
+            if currency is not None:
+                return currency
+    elif isinstance(value, list):
+        for child in value:
+            currency = _nested_currency(child)
+            if currency is not None:
+                return currency
+    return None
+
+
 def _candidate_records(value: Any):
     if isinstance(value, dict):
         identifier = _first_value(value, _ID_KEYS)
@@ -95,6 +115,11 @@ def _candidate_records(value: Any):
                             yield {"provider_id": str(list_id)}
         name = _first_value(value, _NAME_KEYS)
         if identifier is not None or name is not None:
+            yield value
+        elif any(
+            _key(key) in {"legs", "segments", "flights", "itinerary", "itineraries"}
+            for key in value
+        ) and any(_key(key) in _PRICE_KEYS for key in value):
             yield value
         for child in value.values():
             yield from _candidate_records(child)
@@ -114,8 +139,8 @@ def _record(item: dict[str, Any]) -> NormalizedProviderRecord:
     amount = _as_amount(price_value)
     if amount is None:
         amount = _as_amount(_first_value(item, {"amount", "fare", "totalprice", "total_price"}))
-    if currency is None and isinstance(price_value, dict):
-        currency = _first_value(price_value, _CURRENCY_KEYS)
+    if currency is None and isinstance(price_value, (dict, list)):
+        currency = _nested_currency(price_value)
 
     relevant_details = {
         str(key): _compact_detail(child)
@@ -143,7 +168,9 @@ def _record(item: dict[str, Any]) -> NormalizedProviderRecord:
 
 def normalize_provider_result(row: dict[str, Any]) -> NormalizedProviderResult:
     tool = str(row.get("tool", "unknown"))
-    provider = tool.split("__", 1)[0] if "__" in tool else "local"
+    provider = "hotelbeds" if tool == "search_daily_activities" else (
+        tool.split("__", 1)[0] if "__" in tool else "local"
+    )
     status = row.get("status", "success")
     data = _decode_content(row.get("result"))
     error_category = row.get("error_category")
@@ -190,6 +217,7 @@ def normalize_provider_result(row: dict[str, Any]) -> NormalizedProviderResult:
         status="success",
         arguments=row.get("arguments", {}),
         records=records,
+        data=data,
     )
 
 

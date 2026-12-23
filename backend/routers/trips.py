@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 from fastapi import status, HTTPException, Depends
@@ -13,6 +14,8 @@ from sql.models.trip_plan_model import CustomTripPlan
 from dependencies.trip_rate_limit import trip_generation_rate_limit
 from services.trip_generation_service import Trip_Generation_Service
 from sql.models.preference_recommendation_model import PreferenceRecommendation
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/trip",

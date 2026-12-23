@@ -78,6 +78,79 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.manager.execute(tool_name="search_flights", operation=lambda: async_value("ok"))
         self.assertEqual(result, "ok")
 
+    async def test_missing_request_id_is_visible_to_nested_work_and_then_restored(self):
+        observed_ids = []
+
+        async def operation():
+            request_id = execution.request_id_context.get()
+            observed_ids.append(request_id)
+
+            async def nested_logging_call():
+                observed_ids.append(execution.request_id_context.get())
+
+            await nested_logging_call()
+            return request_id
+
+        fallback_id = await self.manager.execute(
+            tool_name="search_flights", operation=operation
+        )
+        self.assertTrue(fallback_id)
+        self.assertEqual(observed_ids, [fallback_id, fallback_id])
+        self.assertIsNone(execution.request_id_context.get())
+
+    async def test_existing_request_id_is_preserved(self):
+        context_token = execution.request_id_context.set("http-request-id")
+        try:
+            async def operation():
+                return execution.request_id_context.get()
+
+            result = await self.manager.execute(
+                tool_name="search_flights",
+                operation=operation,
+                request_id="different-explicit-id",
+            )
+            self.assertEqual(result, "http-request-id")
+            self.assertEqual(execution.request_id_context.get(), "http-request-id")
+        finally:
+            execution.request_id_context.reset(context_token)
+
+    async def test_fallback_request_id_is_restored_after_operation_error(self):
+        observed_ids = []
+
+        async def operation():
+            observed_ids.append(execution.request_id_context.get())
+            raise ValueError("synthetic operation failure")
+
+        result = await self.manager.execute(
+            tool_name="search_flights", operation=operation
+        )
+        self.assertEqual(json.loads(result)["status"], "error")
+        self.assertTrue(observed_ids[0])
+        self.assertIsNone(execution.request_id_context.get())
+
+    async def test_fallback_request_id_is_restored_after_cancellation(self):
+        observed_ids = []
+
+        async def operation():
+            observed_ids.append(execution.request_id_context.get())
+            raise asyncio.CancelledError
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self.manager.execute(tool_name="search_flights", operation=operation)
+        self.assertTrue(observed_ids[0])
+        self.assertIsNone(execution.request_id_context.get())
+
+    async def test_fallback_request_id_is_restored_if_slot_acquisition_raises(self):
+        failing_redis = SimpleNamespace(
+            eval=lambda *args: async_raise(RuntimeError("synthetic slot failure"))
+        )
+        with patch.object(execution, "get_redis_client", return_value=failing_redis):
+            with self.assertRaisesRegex(RuntimeError, "synthetic slot failure"):
+                await self.manager.execute(
+                    tool_name="search_flights", operation=lambda: async_value("unused")
+                )
+        self.assertIsNone(execution.request_id_context.get())
+
     async def test_transient_connection_error_retries(self):
         calls = 0
         retry_events = []
@@ -122,6 +195,39 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         await self.manager.execute(tool_name="search_flights", operation=operation)
         self.assertEqual(calls, 1)
+
+    async def test_mcp_wrapper_preserves_permission_error_details(self):
+        class MCPWrapperError(Exception):
+            def __init__(self):
+                super().__init__("MCP tool returned an error")
+                self.tool_content = [{"text": "HTTP 403: Experiences API access is not enabled"}]
+
+        async def operation():
+            raise MCPWrapperError()
+
+        result = await self.manager.execute(
+            tool_name="nuitee__search_experience_tours", operation=operation
+        )
+        payload = json.loads(result)
+        self.assertEqual(payload["error_category"], "ACCOUNT_PERMISSION_DENIED")
+        self.assertEqual(payload["http_status"], 403)
+        self.assertIn("Experiences API", payload["provider_error_message"])
+
+    async def test_mcp_wrapper_preserves_rate_limit_and_retry_after(self):
+        class MCPWrapperError(Exception):
+            def __init__(self):
+                super().__init__("MCP tool returned an error")
+                self.tool_content = [{"text": "HTTP 429: provider request limit exceeded; Retry-After: 12"}]
+
+        async def operation():
+            raise MCPWrapperError()
+
+        result = await self.manager.execute(
+            tool_name="nuitee__search_experience_tours", operation=operation
+        )
+        payload = json.loads(result)
+        self.assertEqual(payload["error_category"], "RATE_LIMITED")
+        self.assertEqual(payload["http_status"], 429)
 
     async def test_validation_failure_is_not_retried(self):
         calls = 0
@@ -334,6 +440,10 @@ class MCPExecutionTests(unittest.IsolatedAsyncioTestCase):
 
 async def async_value(value):
     return value
+
+
+async def async_raise(exc):
+    raise exc
 
 
 if __name__ == "__main__":

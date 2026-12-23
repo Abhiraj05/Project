@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+import time
 from dotenv import load_dotenv
 
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -27,14 +28,16 @@ logger = logging.getLogger(__name__)
 # only the trip-search tools in this agent's prompt to avoid sending those schemas
 # to Gemini on every agent turn. Other MCP callers retain the full guarded registry.
 TRIP_AGENT_TOOL_ALLOWLIST = frozenset({
+    "ignav__search_airports",
     "ignav__search_flights",
     "nuitee__get_data_hotels",
+    "nuitee__search_hotel_rates",
     "nuitee__get_public_price",
     "geoapify__geocode_address",
     "geoapify__search_places",
 })
-TRIP_RESEARCH_PROMPT = """Select only registered read-only search tools that are relevant to the request. Mandatory: call one complete round-trip flight search, one hotel search, one Geoapify restaurant search, and one daily activity search covering every supplied trip date. Also search tourism places only if the itinerary contract asks for them. Use at most one call per mandatory search category (Geoapify places may be called once per distinct category). The daily activity tool performs one date-filtered provider request for each supplied trip date. Use exact customer dates, route, destination, occupancy and supplied group INR allocations. For flights use max_results=1, market=IN, and the flight allocation as max_price only when route IATA codes and provider schema allow it. For hotels, search metadata once with limit=1 and request public price only when a real hotelId is returned; that quote is cached USD and not confirmed availability. Geoapify place results do not provide meal prices. Use only fields allowed by the bound tool schema. Never invent provider data. Do not book, make payments, return a final itinerary, or call a search tool more than once (Geoapify places may be called once per distinct category)."""
-TRIP_BUDGET_PROMPT = """Allocate the customer's total INR budget for the entire group and entire trip. Use destination, dates, duration, traveler count, interests and stated preferences to decide category amounts; do not use fixed percentage rules. Allocate non-negative INR amounts for flights, accommodation, food, activities, local transportation and other/contingency. Their sum must not exceed the supplied group budget; leave any unallocated remainder explicit by keeping it in other_inr. Provide exactly one daily_food and daily_activities amount for every inclusive trip date. Each daily series must sum to no more than its category amount. Do not claim these are provider prices; this stage only sets search and spending envelopes."""
+TRIP_RESEARCH_PROMPT = """Select only registered read-only search tools that are relevant to the request. The origin and destination in the trip request are human-readable locations. In your first tool-call turn, call ignav__search_airports separately for the exact origin and destination query, and do not call ignav__search_flights in that turn. Inspect both actual result sets; use only returned airport or metro codes that match the respective requested location, and never invent or interchange codes. In a later tool-call turn, call ignav__search_flights only after both lookups returned suitable candidates, using selected codes in the correct origin and destination positions. If either lookup fails or has no suitable candidate, do not call flight search. Mandatory searches also include one hotel metadata search, one Geoapify restaurant search and one daily activity search. Call search_daily_activities once with the complete eligible trip date list; the application performs one Hotelbeds date-range Search with pagination. For activities, use exact dates and interests; do not schedule activities on flight travel dates when flight results establish those dates. Passenger ages are unavailable, so Hotelbeds passenger-specific availability and total prices are not confirmed; preserve any provider starting price as a starting price only. The application resolves only verified Hotelbeds destination codes and, when the selected interest matches, a segment code from the authenticated Contents API catalogue. Use the provider's DEFAULT ordering and preserve multiple candidates; do not request or select only one activity. Do not invent Hotelbeds segment codes, activity details, operational dates, availability, or prices. Do not use a provisional budget allocation as a restrictive flight or hotel search cap. For flights use the exact route, round-trip dates, party count and market=IN; do not add max_stops or max_results unless the discovered provider schema explicitly supports and the user requested them. Keep cabin and other optional filters open unless the user requests a restriction. For Nuitee, interpret the destination and use a valid cityName and ISO alpha-2 countryCode only when supported by the tool. Search multiple hotel metadata candidates. If an actual guest_nationality is present, call search_hotel_rates using discovered hotelIds, the exact stay dates, and the requested adult count; the app currently assumes one shared room. Do not infer nationality. get_public_price is a cached public-source price, not a live room-rate or availability quote. Do not describe metadata or cached public prices as bookable rates. Geoapify restaurant results contain place discovery information, not menu pricing; search for multiple distinct candidates and do not invent prices. Use only fields allowed by bound tool schemas. Never invent provider data. Do not book, make payments or return a final itinerary during the search phase."""
+TRIP_BUDGET_PROMPT = """Allocate the customer's total INR budget for the entire travelling group and entire trip. All category and daily amounts must be non-negative INR amounts for the whole travelling group, never per person. Use destination, dates, duration, traveler count, interests and stated preferences to decide category amounts; do not use fixed percentage rules. Allocate amounts for flights, accommodation, food, activities, local transportation and other/contingency. Their sum must not exceed the supplied group budget; preserve this total-budget constraint and leave any unallocated remainder explicit by keeping it in other_inr. Category allocations are the maximum available budgets for their respective categories. Provide exactly one daily_food and daily_activities amount for every inclusive trip date. Allocate daily amounts across the trip dates while considering the corresponding category total; do not allocate each date independently. The sum of daily_food must never exceed food_inr, and the sum of daily_activities must never exceed activities_inr. Daily amounts are breakdowns of their category totals, not additional expense categories. Do not claim these are provider prices; this stage only sets search and spending envelopes."""
 
 class BudgetedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
     """Check request size and report Gemini usage metadata for LangChain calls."""
@@ -88,11 +91,15 @@ class BudgetedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs,
     ) -> ChatResult:
+        from mcp_integration.execution import request_id_context
+        
         enforce_request_budget(
             messages,
             {key: kwargs[key] for key in ("tools", "response_format") if key in kwargs},
             call_path="trip_agent_async",
         )
+        
+        gemini_start = time.monotonic()
         with observation(
             "gemini_generation",
             as_type="generation",
@@ -120,7 +127,32 @@ class BudgetedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
                     retry_count = 1
                     await asyncio.sleep(1.0)
                     result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            except asyncio.CancelledError:
+                gemini_duration = time.monotonic() - gemini_start
+                logger.error(
+                    "DIAGNOSTIC: Gemini SDK CancelledError | "
+                    "request_id=%s retry_count=%d duration=%.2fs",
+                    request_id_context.get(),
+                    retry_count,
+                    gemini_duration,
+                )
+                update_observation(
+                    generation,
+                    level="ERROR",
+                    status_message="CancelledError",
+                    metadata={"retry_count": retry_count},
+                )
+                raise
             except Exception as exc:
+                gemini_duration = time.monotonic() - gemini_start
+                logger.error(
+                    "DIAGNOSTIC: Gemini SDK exception | "
+                    "request_id=%s exception=%s retry_count=%d duration=%.2fs",
+                    request_id_context.get(),
+                    type(exc).__name__,
+                    retry_count,
+                    gemini_duration,
+                )
                 update_observation(
                     generation,
                     level="ERROR",
@@ -144,6 +176,7 @@ llm = BudgetedChatGoogleGenerativeAI(
     google_api_key=os.getenv("GEMINI_API_KEY"),
     temperature=0,
     max_retries=0,
+    max_output_tokens=int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "12000")),
     request_timeout=float(os.getenv("GEMINI_REQUEST_TIMEOUT", "90")),
 )
 
@@ -153,11 +186,13 @@ async def get_trip_search_tools():
     tools = [
         tool.model_copy(update={
             "description": {
-                "ignav__search_flights": "Search one round-trip fare; supports max_price and max_results.",
-                "nuitee__get_data_hotels": "Search one hotel metadata result by city; does not verify date availability or room price.",
+                "ignav__search_airports": "Search IGNAV's airport directory for a city, metro area, airport name or IATA code. Query the exact requested location and select only a suitable returned code.",
+                "ignav__search_flights": "Search one complete round-trip itinerary. Use exact route, dates, adults and market; max_stops and other filters are optional.",
+                "nuitee__get_data_hotels": "Search multiple hotel metadata candidates using a supported cityName and ISO-3166-1 alpha-2 countryCode. This returns metadata, not rates.",
+                "nuitee__search_hotel_rates": "Search live full-stay Nuitee rates for the discovered hotelIds, exact dates, requested adults, and actual guest_nationality. Assume one shared room. Never infer nationality.",
                 "nuitee__get_public_price": "Get a cached USD public price for one hotel ID, dates, and adults; not live availability.",
                 "geoapify__geocode_address": "Resolve one destination name to coordinates.",
-                "geoapify__search_places": "Find one place near coordinates; supported categories include catering.restaurant and tourism.",
+                "geoapify__search_places": "Find multiple places in a valid geographic area; restaurant discovery does not provide menu prices.",
             }[tool.name]
         })
         for tool in discovered_tools
@@ -199,6 +234,10 @@ def get_structured_trip_model():
     schema = CustomTripItinerary.model_json_schema()
 
     gemini_schema = _gemini_compatible_schema(schema)
+    # Gemini expands bounded array counts into serving states. `days` can hold
+    # 31 nested TripDay/TripActivity objects, exceeding that limit. Pydantic
+    # still enforces max_length=31 when the generated itinerary is validated.
+    gemini_schema["properties"]["days"].pop("maxItems", None)
     return llm.with_structured_output(
         gemini_schema,
         method="json_schema",
