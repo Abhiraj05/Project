@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState, useRef, useEffect } from "react";
+import { Suspense, useState, useRef, useEffect } from "react";
 import { motion } from "framer-motion";
 import { useRouter, useSearchParams } from "next/navigation";
 import Loader from "@/components/Loader";
@@ -9,6 +9,20 @@ import Toast from "@/components/Toast";
 import axios from "axios";
 
 export default function VerifyOTP() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-screen items-center justify-center bg-slate-950">
+          <Loader />
+        </main>
+      }
+    >
+      <VerifyOTPForm />
+    </Suspense>
+  );
+}
+
+function VerifyOTPForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -145,10 +159,11 @@ export default function VerifyOTP() {
     try {
       setLoading(true);
 
+      // POST /auth/verify-otp: verify the submitted code and receive a reset token.
       const response = await axios.post(
         `${process.env.NEXT_PUBLIC_API_URL}/auth/verify-otp`,
         {
-          email: email,
+          user_email: email,
           otp: enteredOtp,
         },
       );
@@ -158,14 +173,13 @@ export default function VerifyOTP() {
         "success",
       );
 
-      const resetToken = response.data?.reset_token;
+      if (!response.data?.reset_token) {
+        throw new Error("The password reset token was not returned.");
+      }
+      sessionStorage.setItem("password_reset_token", response.data.reset_token);
 
       setTimeout(() => {
-        if (resetToken) {
-          router.push(`/set-password?token=${encodeURIComponent(resetToken)}`);
-        } else {
-          router.push("/set-password");
-        }
+        router.push("/reset-password");
       }, 800);
     } catch (err) {
       const detail = err.response?.data?.detail || err.response?.data?.message;
@@ -192,8 +206,9 @@ export default function VerifyOTP() {
     try {
       setResending(true);
 
+      // POST /auth/resend-otp: send a replacement password-reset OTP.
       await axios.post(`${process.env.NEXT_PUBLIC_API_URL}/auth/resend-otp`, {
-        email: email,
+        user_email: email,
       });
 
       setOtp(["", "", "", "", "", ""]);

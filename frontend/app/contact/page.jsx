@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { useRouter } from "next/navigation";
@@ -100,12 +99,14 @@ export default function Feedback() {
     try {
       setLoading(true);
 
+      // POST /public/contact: submit feedback to the backend.
       const response = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL}/feedback/submit`,
+        `${process.env.NEXT_PUBLIC_API_URL}/public/contact`,
         {
           email: formData.email.trim(),
+          subject: `TravelAI feedback: ${formData.category}`,
           feedback: formData.feedback.trim(),
-          category: formData.category,
+          category: [formData.category],
         },
       );
 

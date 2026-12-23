@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import Sidebar from "@/components/Sidebar";
 import DashboardHeader from "@/components/dashboard/DashboardHeader";
-import { initialTrips, formatMoney } from "@/lib/travel";
+import { formatMoney, makeDateLabel } from "@/lib/travel";
 import axios from "axios";
 
 const filters = [
@@ -17,7 +18,10 @@ const filters = [
 ];
 
 export default function HistoryPage() {
-  const [trips, setTrips] = useState(initialTrips);
+  const router = useRouter();
+  const [trips, setTrips] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [filter, setFilter] = useState("All trips");
   const [search, setSearch] = useState("");
   const [view, setView] = useState("grid");
@@ -35,8 +39,72 @@ export default function HistoryPage() {
     [trips, filter, search],
   );
 
-  const removeTrip = (id) =>
-    setTrips((current) => current.filter((trip) => trip.id !== id));
+  useEffect(() => {
+    let cancelled = false;
+    const token = localStorage.getItem("access_token");
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+
+    if (!token) {
+      router.replace("/signin");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!apiUrl) {
+      window.setTimeout(() => {
+        if (cancelled) return;
+        setError("API URL is not configured.");
+        setLoading(false);
+      }, 0);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // GET /trip/history: load saved trips for the signed-in user.
+    axios
+      .get(`${apiUrl}/trip/history`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      .then(({ data }) => {
+        if (cancelled) return;
+        setTrips(
+          (Array.isArray(data) ? data : []).map((trip) => ({
+            ...trip,
+            dates: makeDateLabel(trip.departure_date, trip.return_date),
+            budget: trip.total_budget,
+            categories: trip.travel_interests || [],
+            status:
+              trip.status
+                ?.replaceAll("_", " ")
+                .replace(/^\w/, (letter) => letter.toUpperCase()) ||
+              "Upcoming",
+          })),
+        );
+      })
+      .catch((requestError) => {
+        if (cancelled) return;
+        if ([401, 403].includes(requestError.response?.status)) {
+          localStorage.removeItem("access_token");
+          router.replace("/signin");
+          return;
+        }
+        const detail = requestError.response?.data?.detail;
+        setError(
+          typeof detail === "string"
+            ? detail
+            : requestError.message || "Unable to load your trip history.",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
 
   return (
     <main className="min-h-screen bg-slate-950 text-white">
@@ -76,13 +144,25 @@ export default function HistoryPage() {
 
             <motion.div whileHover={{ y: -2 }} whileTap={{ scale: 0.98 }}>
               <Link
-                href="/chat"
+                href="/dashboard"
                 className="inline-flex items-center gap-2 rounded-xl bg-blue-500 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-400"
               >
                 ＋ Plan a new trip
               </Link>
             </motion.div>
           </motion.div>
+
+          {error && (
+            <p
+              role="alert"
+              className="mb-5 rounded-xl border border-rose-400/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-300"
+            >
+              {error}
+            </p>
+          )}
+          {loading && (
+            <p className="mb-5 text-sm text-slate-400">Loading your trips...</p>
+          )}
 
           <motion.div
             initial="hidden"
@@ -295,16 +375,6 @@ export default function HistoryPage() {
                               ▦ &nbsp;{trip.dates || "Dates to be confirmed"}
                             </p>
                           </div>
-                          <motion.button
-                            whileHover={{ scale: 1.08 }}
-                            whileTap={{ scale: 0.9 }}
-                            onClick={() => removeTrip(trip.id)}
-                            title="Remove trip"
-                            aria-label={`Remove trip to ${trip.destination}`}
-                            className="rounded-lg px-2 py-1 text-slate-600 transition hover:bg-rose-500/10 hover:text-rose-300"
-                          >
-                            ···
-                          </motion.button>
                         </div>
 
                         <div className="mt-4 flex flex-wrap gap-1.5">
@@ -381,8 +451,7 @@ export default function HistoryPage() {
             transition={{ delay: 0.3, duration: 0.4 }}
             className="mt-4 text-xs text-slate-600"
           >
-            Trip history is stored in page state for this demo and resets when
-            the page reloads.
+            Your trip history is synced with your account.
           </motion.p>
         </motion.div>
       </div>

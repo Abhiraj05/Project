@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 
 
+# Allowed feedback categories accepted by the contact form.
 category_type = Literal[
     "General feedback",
     "AI recommendations",
@@ -12,7 +13,7 @@ category_type = Literal[
 ]
 
 
-# contact schema
+# Validates feedback submitted through the contact form.
 class ContactSchema(BaseModel):
     email: str = Field(description="email of the user")
     subject: str = Field(description="email subject")

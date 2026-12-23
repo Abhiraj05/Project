@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import Link from "next/link";
 import Sidebar from "@/components/Sidebar";
@@ -142,10 +142,102 @@ export default function DestinationsPage() {
   const [category, setCategory] = useState("All styles");
   const [region, setRegion] = useState("All regions");
   const [favorites, setFavorites] = useState([2, 8]);
+  const [recommendedDestinations, setRecommendedDestinations] = useState(null);
+  const [recommendationError, setRecommendationError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    const token = localStorage.getItem("access_token");
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+
+    if (!token) return () => {
+      cancelled = true;
+    };
+    if (!apiUrl) {
+      const timeoutId = window.setTimeout(
+        () => setRecommendationError("API URL is not configured."),
+        0,
+      );
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timeoutId);
+      };
+    }
+
+    // GET /trip/suggested-trips: load recommendations based on saved preferences.
+    axios
+      .get(`${apiUrl}/trip/suggested-trips`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      .then(({ data }) => {
+        if (cancelled) return;
+        const recommendations = data?.recommendations;
+        if (!Array.isArray(recommendations) || recommendations.length === 0) {
+          setRecommendedDestinations(null);
+          return;
+        }
+
+        const categoryPresentation = {
+          Adventure: ["🥾", "from-indigo-500/25 via-sky-500/10 to-slate-900"],
+          Culture: ["🏛️", "from-rose-500/25 via-orange-500/10 to-slate-900"],
+          Food: ["🍜", "from-fuchsia-500/20 via-purple-500/10 to-slate-900"],
+          Beaches: ["🏖️", "from-cyan-500/25 via-blue-500/10 to-slate-900"],
+          Nature: ["🌿", "from-lime-500/25 via-green-500/10 to-slate-900"],
+          Relaxation: ["🧘", "from-emerald-500/25 via-teal-500/10 to-slate-900"],
+        };
+        setRecommendedDestinations(
+          recommendations.map((item, index) => {
+            const [emoji, tone] = categoryPresentation[item.category] || [
+              "🌍",
+              "from-blue-500/25 via-indigo-500/10 to-slate-900",
+            ];
+            const continent = item.continent || "";
+            return {
+              id: `recommendation-${index}`,
+              name: item.destination_name,
+              country: item.country,
+              region:
+                continent === "North America" || continent === "South America"
+                  ? "Americas"
+                  : continent,
+              category: item.category,
+              emoji,
+              description: item.description,
+              budget:
+                item.starting_price == null
+                  ? "Ask for an estimate"
+                  : `${item.currency} ${Number(item.starting_price).toLocaleString("en-IN")}`,
+              duration: item.ideal_duration,
+              best: item.best_time_to_visit,
+              tone,
+            };
+          }),
+        );
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        if ([401, 403].includes(error.response?.status)) {
+          localStorage.removeItem("access_token");
+        }
+        const detail = error.response?.data?.detail;
+        setRecommendationError(
+          typeof detail === "string"
+            ? detail
+            : error.message ||
+                "Unable to load your personalized recommendations.",
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const availableDestinations = recommendedDestinations || destinations;
 
   const filteredDestinations = useMemo(
     () =>
-      destinations.filter((destination) => {
+      availableDestinations.filter((destination) => {
         const query = search.toLowerCase();
         return (
           `${destination.name} ${destination.country} ${destination.description}`
@@ -155,7 +247,7 @@ export default function DestinationsPage() {
           (region === "All regions" || destination.region === region)
         );
       }),
-    [search, category, region],
+    [availableDestinations, search, category, region],
   );
 
   const toggleFavorite = (id) =>
@@ -247,7 +339,9 @@ export default function DestinationsPage() {
               </p>
               <h2 className="mt-2 text-2xl font-bold">Popular destinations</h2>
               <p className="mt-1 text-sm text-slate-500">
-                Curated inspiration for your next adventure.
+                {recommendedDestinations
+                  ? "Picked for you from your travel preferences."
+                  : "Curated inspiration for your next adventure."}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -264,6 +358,16 @@ export default function DestinationsPage() {
               ))}
             </div>
           </motion.div>
+
+          {recommendationError && (
+            <p
+              role="alert"
+              className="relative mt-4 rounded-xl border border-amber-400/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+            >
+              Personalized recommendations couldn&apos;t be loaded. Showing
+              popular destinations instead. {recommendationError}
+            </p>
+          )}
 
           <motion.div
             initial={{ opacity: 0, y: 10 }}
@@ -394,7 +498,7 @@ export default function DestinationsPage() {
                       className="mt-5"
                     >
                       <Link
-                        href={`/chat?destination=${encodeURIComponent(`${destination.name}, ${destination.country}`)}`}
+                        href={`/dashboard?destination=${encodeURIComponent(`${destination.name}, ${destination.country}`)}`}
                         className="flex items-center justify-center gap-2 rounded-xl border border-blue-400/20 bg-blue-500/[0.07] py-3 text-xs font-semibold text-blue-300 transition-colors hover:bg-blue-500 hover:text-white"
                       >
                         Plan this trip <span>→</span>
@@ -448,7 +552,7 @@ export default function DestinationsPage() {
               className="shrink-0"
             >
               <Link
-                href="/chat"
+                href="/dashboard"
                 className="block rounded-xl bg-blue-500 px-4 py-3 text-sm font-semibold transition-colors hover:bg-blue-400"
               >
                 Ask TravelAI ↗

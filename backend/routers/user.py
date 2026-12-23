@@ -16,6 +16,7 @@ router = APIRouter(prefix="/user",
 # gets user profile data
 @router.get("/profile")
 async def get_user_profile(current_user=Depends(get_current_user), db: AsyncSession = Depends(create_db_connection)):
+    """fetch the authenticated user's profile and preferences."""
     user = await db.get(Users, current_user.id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="profile not found")
@@ -42,6 +43,7 @@ async def get_user_profile(current_user=Depends(get_current_user), db: AsyncSess
 # updates user account details
 @router.put("/update-profile")
 async def update_user_profile(user: UserProfileFetch, current_user=Depends(get_current_user), db: AsyncSession = Depends(create_db_connection)):
+    """save the authenticated user's profile and preferences."""
     try:
         old_user = await db.get(Users, current_user.id)
         if old_user is None:

@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { useEffect, useState } from "react";
 
 export default function TripPlanningForm({
   form,
@@ -11,9 +12,18 @@ export default function TripPlanningForm({
   categories,
   onToggleCategory,
 }) {
-  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, 10);
+  const [today, setToday] = useState("");
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      const currentDate = new Date();
+      currentDate.setMinutes(
+        currentDate.getMinutes() - currentDate.getTimezoneOffset(),
+      );
+      setToday(currentDate.toISOString().slice(0, 10));
+    }, 0);
+    return () => window.clearTimeout(timeoutId);
+  }, []);
 
   const updateField = (field, value) => {
     setForm((current) => ({ ...current, [field]: value }));
@@ -45,6 +55,25 @@ export default function TripPlanningForm({
       <form onSubmit={onSubmit} className="space-y-5 p-5">
         <div>
           <label
+            htmlFor="planner-origin"
+            className="text-sm font-medium text-slate-200"
+          >
+            Starting location
+          </label>
+          <input
+            id="planner-origin"
+            type="text"
+            value={form.origin}
+            onChange={(event) => updateField("origin", event.target.value)}
+            placeholder="e.g. Mumbai, India"
+            minLength={2}
+            required
+            className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-3 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+          />
+        </div>
+
+        <div>
+          <label
             htmlFor="planner-destination"
             className="text-sm font-medium text-slate-200"
           >
@@ -56,6 +85,7 @@ export default function TripPlanningForm({
             value={form.destination}
             onChange={(event) => updateField("destination", event.target.value)}
             placeholder="e.g. Goa, Manali, Japan"
+            minLength={2}
             required
             className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-3 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
           />
@@ -113,7 +143,8 @@ export default function TripPlanningForm({
               <input
                 id="planner-budget"
                 type="number"
-                min="1"
+                min="10000"
+                step="1"
                 value={form.budget}
                 onChange={(event) => updateField("budget", event.target.value)}
                 placeholder="25000"

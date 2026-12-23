@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+# Validates one normalized place, hotel, activity, or flight result.
 class NormalizedProviderRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -27,6 +28,7 @@ class NormalizedProviderRecord(BaseModel):
         return value.upper() if value else value
 
 
+# Represents the normalized status, arguments, and records from a provider call.
 class NormalizedProviderResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

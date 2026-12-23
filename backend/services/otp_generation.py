@@ -1,11 +1,14 @@
 import secrets
 
-# generates otp of 4 digits
+# Generates a six-digit verification code.
 def generate_otp():
-    random_num = str(secrets.randbelow(9000)+(1000))
-    return random_num
+    return str(secrets.randbelow(900000) + 100000)
 
 
 # creates otp key
 def otp_key(email):
     return f"otpkey:{email}"
+
+
+def password_reset_token_key(token):
+    return f"password-reset-token:{token}"

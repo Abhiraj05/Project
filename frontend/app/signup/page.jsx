@@ -124,14 +124,19 @@ export default function SignUp() {
     setSubmitting(true);
 
     try {
+      // POST /auth/signup: create the account and receive its access token.
       const response = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/register`,
+        `${process.env.NEXT_PUBLIC_API_URL}/auth/signup`,
         {
-          fullname: formData.fullname.trim(),
+          name: formData.fullname.trim(),
           email: formData.email.trim().toLowerCase(),
           password: formData.password,
         },
       );
+
+      if (response.data?.access_token) {
+        localStorage.setItem("access_token", response.data.access_token);
+      }
 
       showToast(
         response.data?.message || "Account created successfully.",
@@ -139,7 +144,7 @@ export default function SignUp() {
       );
 
       setTimeout(() => {
-        router.push("/signin");
+        router.push("/preferences");
       }, 900);
     } catch (error) {
       const message =

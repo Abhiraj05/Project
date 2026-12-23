@@ -38,10 +38,29 @@ const cardVariants = {
   },
 };
 
+function getApiUrl() {
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+  if (!apiUrl) {
+    throw new Error("API URL is not configured.");
+  }
+  return apiUrl;
+}
+
+function getAuthConfig() {
+  const token = localStorage.getItem("access_token");
+  if (!token) {
+    throw new Error("Please sign in to continue.");
+  }
+  return {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  };
+}
+
 export default function Profile() {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
-  const [fetching, setFetching] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -76,34 +95,6 @@ export default function Profile() {
     }));
   };
 
-  const getApiUrl = () => {
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
-
-    if (!apiUrl) {
-      throw new Error("API URL is not configured.");
-    }
-
-    return apiUrl;
-  };
-
-  const getToken = () => {
-    return localStorage.getItem("access_token");
-  };
-
-  const getAuthConfig = () => {
-    const token = getToken();
-
-    if (!token) {
-      throw new Error("Please sign in to continue.");
-    }
-
-    return {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    };
-  };
-
   const handleChange = (e) => {
     const { name, value } = e.target;
 
@@ -118,14 +109,18 @@ export default function Profile() {
 
     const fetchProfile = async () => {
       try {
+        // GET /user/profile: load the signed-in user's profile and preferences.
         const response = await axios.get(
-          `${getApiUrl()}/auth/get-profile`,
+          `${getApiUrl()}/user/profile`,
           getAuthConfig(),
         );
 
         if (cancelled) return;
 
-        const user = response.data?.user ?? response.data;
+        const user =
+          response.data?.user_profile_data ??
+          response.data?.user ??
+          response.data;
 
         setFormData({
           fullname: user.fullname ?? user.name ?? "",
@@ -158,10 +153,6 @@ export default function Profile() {
           }, 1200);
         } else {
           showToast(message, "error");
-        }
-      } finally {
-        if (!cancelled) {
-          setFetching(false);
         }
       }
     };
@@ -227,8 +218,9 @@ export default function Profile() {
     setSaving(true);
 
     try {
+      // PUT /user/update-profile: save profile details and travel preferences.
       const response = await axios.put(
-        `${getApiUrl()}/auth/update-profile`,
+        `${getApiUrl()}/user/update-profile`,
         {
           fullname: formData.fullname.trim(),
           email: formData.email.trim().toLowerCase(),
@@ -267,6 +259,7 @@ export default function Profile() {
     setDeleting(true);
 
     try {
+      // DELETE /auth/delete-account: permanently delete the signed-in account.
       const response = await axios.delete(
         `${getApiUrl()}/auth/delete-account`,
         getAuthConfig(),

@@ -1,3 +1,5 @@
+import secrets
+
 from fastapi import status, HTTPException, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter
@@ -11,7 +13,11 @@ from schemas.user_login_schema import UserLoginSchema
 from schemas.reset_mail_schema import ResetMailSchema
 from schemas.verify_otp_schema import VerifyOtpSchema
 from schemas.set_new_password_schema import SetNewPasswordSchema
-from services.otp_generation import generate_otp, otp_key
+from services.otp_generation import (
+    generate_otp,
+    otp_key,
+    password_reset_token_key,
+)
 from services.email_service import create_mail, registration_successful_body, password_reset_otp_body, password_reset_successful_body
 from sql.models.user_model import Users
 from sql.models.user_profile_model import UserProfile
@@ -23,6 +29,7 @@ router = APIRouter(prefix="/auth",
 
 
 def _profile_name(value: str) -> str:
+    """Normalize a profile value for consistent persistence."""
     return value.strip().lower().replace("_", "-")
 
 
@@ -31,6 +38,7 @@ async def get_profile(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(create_db_connection),
 ):
+    """fetch the authenticated user's profile and preferences."""
     user = await db.get(Users, current_user.id)
     if user is None:
         raise HTTPException(
@@ -62,6 +70,7 @@ async def update_profile(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(create_db_connection),
 ):
+    """save the authenticated user's profile and preferences."""
     user = await db.get(Users, current_user.id)
     if user is None:
         raise HTTPException(
@@ -121,6 +130,7 @@ async def delete_account(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(create_db_connection),
 ):
+    """remove the authenticated user's account."""
     user = await db.get(Users, current_user.id)
     if user is None:
         raise HTTPException(
@@ -142,139 +152,176 @@ async def delete_account(
 # checks whether new or older user & then register's user
 @router.post("/signup")
 async def create_user(user: UserSchema, db: AsyncSession = Depends(create_db_connection)):
-    user_name = user.name
-    user_email = user.email
-
+    """register a user and return an access token."""
     try:
-        user_query = await db.execute(select(Users).where(Users.email == user_email))
-        is_old_user = user_query.mappings().first()
+        existing_user = await db.scalar(select(Users).where(Users.email == user.email))
+        if existing_user is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="user already exists",
+            )
 
-        if is_old_user is None:
-           
-            new_user = Users(name=user_name, email=user_email, phone_no=user.phone_no, gender=user.gender,
-                                   password_hash=hash_password(user.password))
-            
-            db.add(new_user)
-            await db.commit()
-            await db.refresh(new_user)
+        new_user = Users(
+            name=user.name,
+            email=user.email,
+            phone_no=user.phone_no,
+            gender=user.gender,
+            password_hash=hash_password(user.password),
+        )
+        db.add(new_user)
+        await db.commit()
+        await db.refresh(new_user)
 
-            email_sub = "Registration Successful"
-            email_body = registration_successful_body(user_name)
-
-            await create_mail(email_sub, user_email, email_body)
-
-            return {"message": "registered successfully !"}
-
-        else:
-            return HTTPException(status_code=status.HTTP_409_CONFLICT, detail="user already exist !")
-
-    except:
+        await create_mail(
+            "Registration Successful",
+            user.email,
+            registration_successful_body(user.name),
+        )
+        return {
+            "message": "registered successfully",
+            "access_token": create_token({"sub": new_user.email}),
+        }
+    except HTTPException:
+        await db.rollback()
+        raise
+    except Exception as exc:
+        await db.rollback()
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="registration failed !")
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="registration failed",
+        ) from exc
 
 
 # checks credentials & login's the user
 @router.post("/signin")
 async def login(user: UserLoginSchema, db: AsyncSession = Depends(create_db_connection)):
-    user_email = user.email
-
+    """authenticate a user and return an access token."""
     try:
-        user_query = await db.execute(select(Users).where(Users.email == user_email))
-        old_user_data = user_query.scalar_one_or_none()
-
-      
-
-        if old_user_data is None or not verify_password(user.password, old_user_data.password_hash):
-            return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials !")
-
-        else:
-            user_name = old_user_data.name
-            token = create_token({"sub": old_user_data.email})
-            return {"message": "login successfully !", "access_token": token, "user_name": user_name}
-
-    except:
+        account = await db.scalar(select(Users).where(Users.email == user.email))
+        if account is None or not verify_password(user.password, account.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid credentials",
+            )
+        return {
+            "message": "login successfully",
+            "access_token": create_token({"sub": account.email}),
+            "user_name": account.name,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="login failed !")
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="login failed",
+        ) from exc
 
 
 # sends reset password mail to user
 @router.post("/reset-password")
 async def reset_password(email: ResetMailSchema, db: AsyncSession = Depends(create_db_connection)):
-    user_email = email.user_email
-
-    try:
-        user_query = await db.execute(select(Users).where(Users.email == user_email))
-        is_old_user = user_query.scalars().first()
-
-        if is_old_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="profile not found !")
-        else:
-            otp = generate_otp()
-            redis = get_redis_client()
-            await redis.set(otp_key(user_email), otp, ex=60)
-            user_name = is_old_user.name
-            email_sub = "Reset Your Password"
-            email_body = password_reset_otp_body(user_name, otp)
-
-            await create_mail(email_sub, user_email, email_body)
-
-            return {"message": "reset password mail sent successfully !"}
-
-    except:
+    """send a password-reset verification code."""
+    user_email = email.user_email.strip().lower()
+    account = await db.scalar(select(Users).where(Users.email == user_email))
+    if account is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="failed to sent reset email !")
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="profile not found",
+        )
+
+    otp = generate_otp()
+    await get_redis_client().set(otp_key(user_email), otp, ex=300)
+    await create_mail(
+        "Reset Your Password",
+        user_email,
+        password_reset_otp_body(account.name, int(otp)),
+    )
+    return {"message": "reset password mail sent successfully"}
+
+
+@router.post("/resend-otp")
+async def resend_otp(email: ResetMailSchema, db: AsyncSession = Depends(create_db_connection)):
+    """send a replacement password-reset code."""
+    user_email = email.user_email.strip().lower()
+    account = await db.scalar(select(Users).where(Users.email == user_email))
+    if account is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="profile not found",
+        )
+
+    otp = generate_otp()
+    await get_redis_client().set(otp_key(user_email), otp, ex=300)
+    await create_mail(
+        "Reset Your Password",
+        user_email,
+        password_reset_otp_body(account.name, int(otp)),
+    )
+    return {"message": "a new verification code has been sent"}
 
 
 # verify otp entered by user
 @router.post("/verify-otp")
 async def verify_otp(data: VerifyOtpSchema):
-    user_email = data.user_email
-
-    try:
-        redis = get_redis_client()
-        is_otp = int(await redis.get(otp_key(user_email)))
-
-        if not is_otp:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="otp not found !")
-
-        elif data.otp == is_otp:
-            await redis.delete(otp_key(user_email))
-
-        return {"message": "otp verified successfully !"}
-
-    except:
+    """verify a code and issue a short-lived reset token."""
+    user_email = data.user_email.strip().lower()
+    redis = get_redis_client()
+    stored_otp = await redis.get(otp_key(user_email))
+    if stored_otp is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="failed to verify otp !")
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="otp not found or expired",
+        )
+    if data.otp != int(stored_otp):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid otp",
+        )
+
+    await redis.delete(otp_key(user_email))
+    reset_token = secrets.token_urlsafe(32)
+    await redis.set(password_reset_token_key(reset_token), user_email, ex=300)
+    return {
+        "message": "otp verified successfully",
+        "reset_token": reset_token,
+    }
 
 
 # update password of the user
 @router.post("/update-password")
 async def update_password(data: SetNewPasswordSchema, db: AsyncSession = Depends(create_db_connection)):
-    user_email = data.user_email
-
-    try:
-        user_query = await db.execute(select(Users).where(Users.email == user_email))
-        is_old_user = user_query.scalars().first()
-
-        if is_old_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="profile not found !")
-        else:
-            is_old_user.password = hash_password(data.user_password)
-            await db.commit()
-            await db.refresh(is_old_user)
-
-            user_email = is_old_user.email
-            user_name = is_old_user.name
-            email_sub = "Password Reset Successful"
-            email_body = password_reset_successful_body(user_name)
-
-            await create_mail(email_sub, user_email, email_body)
-
-            return {"message": "password updated successfully !"}
-
-    except:
+    """set a password using its verified reset token."""
+    redis = get_redis_client()
+    token_key = password_reset_token_key(data.reset_token)
+    user_email = await redis.get(token_key)
+    if user_email is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="failed to update password !")
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="password reset token is invalid or expired",
+        )
+    if isinstance(user_email, bytes):
+        user_email = user_email.decode("utf-8")
+
+    account = await db.scalar(select(Users).where(Users.email == user_email))
+    if account is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="profile not found",
+        )
+    try:
+        account.password_hash = hash_password(data.user_password)
+        await db.commit()
+        await db.refresh(account)
+        await redis.delete(token_key)
+        await create_mail(
+            "Password Reset Successful",
+            account.email,
+            password_reset_successful_body(account.name, account.email),
+        )
+        return {"message": "password updated successfully"}
+    except Exception as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to update password",
+        ) from exc
