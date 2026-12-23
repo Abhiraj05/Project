@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { useRouter } from "next/navigation";
 import Sidebar from "@/components/Sidebar";
 import DashboardHeader from "@/components/dashboard/DashboardHeader";
 import TripPlanningForm from "@/components/dashboard/TripPlanningForm";
@@ -49,7 +50,7 @@ const initialMessage = {
   id: 1,
   role: "assistant",
   type: "text",
-  text: "Hi! 👋 I'm TravelAI, your personal travel planner. I'll help you design the perfect trip. To get started, tell me where you want to go, how many days you have, your approximate budget in INR, how many people are travelling, and what activities you enjoy. You can also share these details one at a time!",
+  text: "Hi! 👋 I'm TravelAI, your personal travel planner. Use the trip form to add your starting location, destination, travel dates, budget, travelers, and interests. I can also answer travel questions and help refine a proposal.",
   time: "Just now",
 };
 
@@ -71,6 +72,15 @@ function formatDate(date) {
   });
 }
 
+function getApiErrorMessage(error, fallback) {
+  const detail = error?.response?.data?.detail || error?.response?.data?.message;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => item.msg || String(item)).join(", ");
+  }
+  return error?.message || fallback;
+}
+
 function getDuration(startDate, endDate, fallback = 3) {
   if (!startDate || !endDate) return fallback;
 
@@ -83,87 +93,39 @@ function getDuration(startDate, endDate, fallback = 3) {
   );
 }
 
-function makeItinerary(destination, duration, preferences) {
-  const activities = [
-    {
-      title: "Arrival and local exploration",
-      description: `Arrive in ${destination}, settle into your accommodation, and explore the surrounding area.`,
-      icon: "✈️",
-    },
-    {
-      title: "Discover local attractions",
-      description: `Explore popular attractions, landmarks, and cultural highlights around ${destination}.`,
-      icon: "🏛️",
-    },
-    {
-      title: "Local food and experiences",
-      description: `Discover regional cuisine, local markets, and authentic experiences in ${destination}.`,
-      icon: "🍜",
-    },
-    {
-      title: "Adventure and activities",
-      description: `Enjoy activities based on your interests: ${preferences.join(", ")}.`,
-      icon: "🏔️",
-    },
-    {
-      title: "Explore hidden gems",
-      description: `Visit scenic spots and discover less crowded places around ${destination}.`,
-      icon: "📸",
-    },
-    {
-      title: "Relax and explore",
-      description: `Enjoy a flexible day for sightseeing, relaxation, and optional activities.`,
-      icon: "🌿",
-    },
-    {
-      title: "Final discoveries",
-      description: `Enjoy your remaining time in ${destination}, explore local shops, and prepare for departure.`,
-      icon: "🛍️",
-    },
-  ];
-
-  return Array.from({ length: duration }, (_, index) => ({
-    day: index + 1,
-    ...activities[index % activities.length],
-  }));
-}
-
-function createPlan(details) {
-  const budget = Number(details.budget);
-  const duration = getDuration(
-    details.startDate,
-    details.endDate,
-    details.duration || 3,
-  );
-
-  const accommodation = Math.round(budget * 0.35);
-  const transportation = Math.round(budget * 0.25);
-  const activities = Math.round(budget * 0.2);
-  const food = Math.round(budget * 0.15);
-  const other = budget - accommodation - transportation - activities - food;
+function makePlanFromApiResponse(response) {
+  const trip = response.trip;
+  const itinerary = response.itinerary;
+  const costs = itinerary.cost_breakdown || {};
 
   return {
-    id: Date.now(),
-    destination: details.destination,
-    startDate: details.startDate || "",
-    endDate: details.endDate || "",
-    dates:
-      details.startDate && details.endDate
-        ? `${formatDate(details.startDate)} – ${formatDate(details.endDate)}`
-        : `${duration}-day trip`,
-    duration,
-    travelers: Math.max(1, Number(details.travelers) || 1),
-    budget,
-    estimatedTotal: budget,
-    categories: [...details.categories],
+    id: trip.id,
+    destination: trip.destination,
+    dates: `${formatDate(trip.departure_date)} – ${formatDate(trip.return_date)}`,
+    duration: itinerary.days.length,
+    travelers: trip.travelers,
+    budget: trip.total_budget,
+    estimatedTotal: itinerary.estimated_total_cost,
+    categories: (trip.travel_interests || []).map(
+      (interest) => interest.charAt(0).toUpperCase() + interest.slice(1),
+    ),
     status: "Awaiting approval",
-    itinerary: makeItinerary(details.destination, duration, details.categories),
+    itinerary: itinerary.days.map((day) => ({
+      day: day.day_number,
+      title: day.title,
+      icon: "🧭",
+      description: day.activities
+        .map((activity) =>
+          [activity.name, activity.description].filter(Boolean).join(" — "),
+        )
+        .join(" "),
+    })),
     costs: [
-      { label: "Accommodation", amount: accommodation, icon: "🏨" },
-      { label: "Transportation", amount: transportation, icon: "✈️" },
-      { label: "Activities", amount: activities, icon: "🎟️" },
-      { label: "Food and dining", amount: food, icon: "🍽️" },
-      { label: "Other expenses", amount: other, icon: "🧾" },
+      { label: "Flights", amount: costs.flights, icon: "✈️" },
+      { label: "Accommodation", amount: costs.accommodation, icon: "🏨" },
+      { label: "Food", amount: costs.food, icon: "🍽️" },
+      { label: "Transportation", amount: costs.transportation, icon: "🚆" },
+      { label: "Activities", amount: costs.activities, icon: "🎟️" },
     ],
   };
 }
@@ -350,9 +312,11 @@ function updateDetailsFromMessage(text, previous) {
 function getMissingDetails(details) {
   const missing = [];
 
+  if (!details.origin) missing.push("starting location");
   if (!details.destination) missing.push("destination");
   if (!details.budget || details.budget <= 0) missing.push("budget");
-  if (!details.duration || details.duration <= 0) missing.push("trip duration");
+  if (!details.startDate || !details.endDate)
+    missing.push("departure and return dates");
   if (!details.travelers || details.travelers < 1)
     missing.push("number of travelers");
   if (!details.categories.length) missing.push("travel interests");
@@ -371,11 +335,13 @@ function formatMissingDetails(missing) {
 }
 
 export default function DashboardPage() {
+  const router = useRouter();
   const [messages, setMessages] = useState([initialMessage]);
   const [input, setInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
 
   const [details, setDetails] = useState({
+    origin: "",
     destination: "",
     startDate: "",
     endDate: "",
@@ -389,6 +355,7 @@ export default function DashboardPage() {
   const [trips, setTrips] = useState([]);
   const [notice, setNotice] = useState("");
   const [planningForm, setPlanningForm] = useState({
+    origin: "",
     destination: "",
     startDate: "",
     endDate: "",
@@ -407,6 +374,20 @@ export default function DashboardPage() {
       block: "end",
     });
   }, [messages, isTyping]);
+
+  useEffect(() => {
+    const destination = new URLSearchParams(window.location.search).get(
+      "destination",
+    );
+    if (!destination) return;
+
+    const timeoutId = window.setTimeout(
+      () =>
+        setPlanningForm((current) => ({ ...current, destination })),
+      0,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -430,9 +411,43 @@ export default function DashboardPage() {
     ]);
   };
 
-  const processUserMessage = (text) => {
-    const lower = text.toLowerCase();
+  const requestTripPlan = async (tripDetails) => {
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+    const token = localStorage.getItem("access_token");
+    if (!apiUrl) throw new Error("API URL is not configured.");
+    if (!token) {
+      router.replace("/signin");
+      throw new Error("Please sign in to generate a trip plan.");
+    }
 
+    try {
+      // POST /trip/custom-trip-plan: generate and save a personalized itinerary.
+      const { data } = await axios.post(
+        `${apiUrl}/trip/custom-trip-plan`,
+        {
+          origin: tripDetails.origin,
+          destination: tripDetails.destination,
+          departure_date: tripDetails.startDate,
+          return_date: tripDetails.endDate,
+          total_budget: Number(tripDetails.budget),
+          travelers: Number(tripDetails.travelers),
+          travel_interests: tripDetails.categories.map((item) =>
+            item.toLowerCase(),
+          ),
+        },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      return makePlanFromApiResponse(data);
+    } catch (error) {
+      if ([401, 403].includes(error.response?.status)) {
+        localStorage.removeItem("access_token");
+        router.replace("/signin");
+      }
+      throw error;
+    }
+  };
+
+  const processUserMessage = async (text) => {
     // Handle final approval requests.
     if (
       activePlan &&
@@ -441,19 +456,44 @@ export default function DashboardPage() {
         text,
       )
     ) {
-      const approvedPlan = {
-        ...activePlan,
-        status: "Booking requested",
-        approvedAt: new Date().toISOString(),
-      };
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+      const token = localStorage.getItem("access_token");
+      if (!apiUrl || !token) {
+        appendAssistantMessage(
+          "Your session or API configuration is missing. Please sign in again before confirming this trip.",
+        );
+        if (!token) router.replace("/signin");
+        return;
+      }
 
+      try {
+        // PUT /trip/history/{trip_id}: save the user's approval status for this trip.
+        await axios.put(
+          `${apiUrl}/trip/history/${activePlan.id}`,
+          { status: "booking_requested" },
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+      } catch (error) {
+        if ([401, 403].includes(error.response?.status)) {
+          localStorage.removeItem("access_token");
+          router.replace("/signin");
+        }
+        appendAssistantMessage(
+          getApiErrorMessage(
+            error,
+            "Unable to update this trip in your history.",
+          ),
+        );
+        return;
+      }
+
+      const approvedPlan = { ...activePlan, status: "Booking requested" };
       setActivePlan(approvedPlan);
-
-      setTrips((current) => [
-        approvedPlan,
-        ...current.filter((trip) => trip.id !== approvedPlan.id),
-      ]);
-
+      setTrips((current) =>
+        current.map((trip) =>
+          trip.id === approvedPlan.id ? approvedPlan : trip,
+        ),
+      );
       setMessages((current) =>
         current.map((message) =>
           message.type === "plan" && message.plan.id === approvedPlan.id
@@ -461,12 +501,10 @@ export default function DashboardPage() {
             : message,
         ),
       );
-
       appendAssistantMessage(
-        `Your proposal for ${approvedPlan.destination} has been approved and saved to your trip history. The estimated budget is ${formatMoney(approvedPlan.estimatedTotal)}. Please note that this demo does not make real reservations.`,
+        `Your proposal for ${approvedPlan.destination} has been approved and saved to your trip history. The estimated budget is ${formatMoney(approvedPlan.estimatedTotal)}. Please note that this does not make a reservation.`,
       );
-
-      setNotice("Trip proposal approved and saved to session history.");
+      setNotice("Trip approval saved to your account.");
       return;
     }
 
@@ -496,9 +534,18 @@ export default function DashboardPage() {
 
       setDetails(updatedDetails);
 
-      const revisedPlan = createPlan(updatedDetails);
+      let revisedPlan;
+      try {
+        revisedPlan = await requestTripPlan(updatedDetails);
+      } catch (error) {
+        appendAssistantMessage(
+          getApiErrorMessage(error, "Unable to update the trip proposal."),
+        );
+        return;
+      }
 
       setActivePlan(revisedPlan);
+      setTrips((current) => [revisedPlan, ...current]);
 
       setMessages((current) => [
         ...current,
@@ -545,9 +592,21 @@ export default function DashboardPage() {
 
       setDetails(updatedDetails);
 
-      const revisedPlan = createPlan(updatedDetails);
+      let revisedPlan;
+      try {
+        revisedPlan = await requestTripPlan(updatedDetails);
+      } catch (error) {
+        appendAssistantMessage(
+          getApiErrorMessage(
+            error,
+            "Unable to create the revised trip proposal.",
+          ),
+        );
+        return;
+      }
 
       setActivePlan(revisedPlan);
+      setTrips((current) => [revisedPlan, ...current]);
 
       setMessages((current) => [
         ...current,
@@ -600,44 +659,100 @@ export default function DashboardPage() {
     }
 
     // Collect initial requirements or update incomplete requirements.
-    const updatedDetails = updateDetailsFromMessage(text, details);
-    const missing = getMissingDetails(updatedDetails);
-
-    setDetails(updatedDetails);
-
-    if (missing.length > 0) {
-      appendAssistantMessage(formatMissingDetails(missing));
-      return;
+    try {
+      const reply = await requestTravelAssistant([
+        ...messages.filter((message) => message.type === "text").slice(-11),
+        { role: "user", text },
+      ]);
+      appendAssistantMessage(reply);
+    } catch (error) {
+      if (error.message === "Please sign in to chat with TravelAI.") {
+        router.replace("/signin");
+      }
+      appendAssistantMessage(error.message || "TravelAI is unavailable.");
     }
-
-    // Generate the first proposal or start a new one.
-    const plan = createPlan(updatedDetails);
-
-    setActivePlan(plan);
-
-    setMessages((current) => [
-      ...current,
-      {
-        id: Date.now() + Math.random(),
-        role: "assistant",
-        type: "plan",
-        plan,
-        text: "I've prepared your initial trip proposal based on your requirements. Review the itinerary and estimated budget below. You can ask me to modify anything before we finalize it.",
-        time: "Just now",
-      },
-      {
-        id: Date.now() + Math.random(),
-        role: "assistant",
-        type: "text",
-        text: "What do you think? Would you like any changes to the destination, duration, activities, or budget? I'll keep refining the proposal until you're happy, then ask for your approval.",
-        time: "Just now",
-      },
-    ]);
-
-    setNotice("Trip proposal generated. You can request changes in the chat.");
   };
 
-  const sendMessage = (value = input) => {
+  const requestTravelAssistant = (conversation) =>
+    new Promise((resolve, reject) => {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL;
+      const token = localStorage.getItem("access_token");
+      if (!apiUrl) {
+        reject(new Error("API URL is not configured."));
+        return;
+      }
+      if (!token) {
+        reject(new Error("Please sign in to chat with TravelAI."));
+        return;
+      }
+
+      const socketUrl = `${apiUrl.replace(/^http/, "ws").replace(/\/+$/, "")}/agent/chat?token=${encodeURIComponent(token)}`;
+      // WS /agent/chat: send the conversation to the authenticated travel assistant.
+      const socket = new WebSocket(socketUrl);
+      let settled = false;
+      const rejectOnce = (error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        reject(error);
+      };
+      const resolveOnce = (reply) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        resolve(reply);
+      };
+      const timeoutId = window.setTimeout(() => {
+        socket.close();
+        rejectOnce(new Error("TravelAI did not respond in time. Please try again."));
+      }, 90000);
+
+      socket.onopen = () => {
+        socket.send(
+          JSON.stringify({
+            messages: conversation.map((message) => ({
+              role: message.role,
+              content: message.text,
+            })),
+          }),
+        );
+      };
+      socket.onmessage = (event) => {
+        window.clearTimeout(timeoutId);
+        try {
+          const response = JSON.parse(event.data);
+          if (response.error) {
+            rejectOnce(new Error(response.error));
+          } else if (typeof response.message === "string") {
+            resolveOnce(response.message);
+          } else {
+            rejectOnce(new Error("TravelAI returned an invalid response."));
+          }
+        } catch (error) {
+          rejectOnce(
+            error instanceof SyntaxError
+              ? new Error("TravelAI returned an invalid response.")
+              : error,
+          );
+        } finally {
+          socket.close();
+        }
+      };
+      socket.onerror = () => {
+        rejectOnce(new Error("Unable to connect to TravelAI."));
+      };
+      socket.onclose = (event) => {
+        if (!settled) {
+          rejectOnce(
+            event.code === 4401
+              ? new Error("Please sign in to chat with TravelAI.")
+              : new Error("TravelAI closed the connection before replying."),
+          );
+        }
+      };
+    });
+
+  const sendMessage = async (value = input) => {
     const text = value.trim();
 
     if (!text || isTyping) return;
@@ -658,17 +773,44 @@ export default function DashboardPage() {
 
     setIsTyping(true);
 
-    timerRef.current = window.setTimeout(() => {
-      processUserMessage(text);
+    if (activePlan) {
+      timerRef.current = window.setTimeout(() => {
+        processUserMessage(text)
+          .catch((error) =>
+            appendAssistantMessage(
+              error.message || "Unable to process your trip request.",
+            ),
+          )
+          .finally(() => {
+            setIsTyping(false);
+            timerRef.current = null;
+          });
+      }, 400);
+      return;
+    }
+
+    const conversation = [
+      ...messages.filter((message) => message.type === "text").slice(-11),
+      { role: "user", text },
+    ];
+    try {
+      const reply = await requestTravelAssistant(conversation);
+      appendAssistantMessage(reply);
+    } catch (error) {
+      if (error.message === "Please sign in to chat with TravelAI.") {
+        router.replace("/signin");
+      }
+      appendAssistantMessage(error.message || "TravelAI is unavailable.");
+    } finally {
       setIsTyping(false);
-      timerRef.current = null;
-    }, 400);
+    }
   };
 
-  const handlePlanningFormSubmit = (event) => {
+  const handlePlanningFormSubmit = async (event) => {
     event.preventDefault();
     setPlanningFormError("");
 
+    const origin = planningForm.origin.trim();
     const destination = planningForm.destination.trim();
     const budget = Number(planningForm.budget);
     const startDate = planningForm.startDate;
@@ -676,22 +818,33 @@ export default function DashboardPage() {
     const travelers = Number(planningForm.travelers);
 
     if (
+      !origin ||
       !destination ||
       !startDate ||
       !endDate ||
       !Number.isFinite(budget) ||
-      budget <= 0
+      budget < 10000
     ) {
       setPlanningFormError(
-        "Please complete the destination, dates, and a valid budget.",
+        "Please enter your starting point, destination, dates, and a budget of at least ₹10,000.",
       );
       return;
     }
 
-    if (endDate < startDate) {
+    if (endDate <= startDate) {
       setPlanningFormError(
-        "The return date must be on or after the departure date.",
+        "The return date must be after the departure date.",
       );
+      return;
+    }
+
+    const tripDays =
+      (new Date(`${endDate}T00:00:00`).getTime() -
+        new Date(`${startDate}T00:00:00`).getTime()) /
+        86400000 +
+      1;
+    if (tripDays > 31) {
+      setPlanningFormError("Trip duration cannot exceed 31 days.");
       return;
     }
 
@@ -700,10 +853,64 @@ export default function DashboardPage() {
       return;
     }
 
-    const formattedBudget = budget.toLocaleString("en-IN");
-    const prompt = `Plan a trip to ${destination} from ${startDate} to ${endDate} with a budget of ₹${formattedBudget} for ${travelers} travelers interested in ${planningForm.categories.join(", ")}. Generate a day-by-day itinerary and estimated expenses. Present it as a proposal, let me request changes in this chat, and ask for explicit final approval before treating it as approved.`;
+    const userMessage = `Plan a trip from ${origin} to ${destination}, ${startDate} to ${endDate}, for ${travelers} traveler${travelers === 1 ? "" : "s"}.`;
+    setMessages((current) => [
+      ...current,
+      {
+        id: Date.now() + Math.random(),
+        role: "user",
+        type: "text",
+        text: userMessage,
+        time: "Just now",
+      },
+    ]);
+    setIsTyping(true);
 
-    sendMessage(prompt);
+    try {
+      const plan = await requestTripPlan({
+        origin,
+        destination,
+        startDate,
+        endDate,
+        budget,
+        travelers,
+        categories: planningForm.categories,
+      });
+      setDetails({
+        origin,
+        destination,
+        startDate,
+        endDate,
+        duration: plan.duration,
+        budget,
+        travelers,
+        categories: plan.categories,
+      });
+      setActivePlan(plan);
+      setTrips((current) => [plan, ...current]);
+      setMessages((current) => [
+        ...current,
+        {
+          id: Date.now() + Math.random(),
+          role: "assistant",
+          type: "plan",
+          plan,
+          text: "Your personalized itinerary is ready. Review the proposal and request any changes before final approval.",
+          time: "Just now",
+        },
+      ]);
+      setNotice("Trip proposal generated and saved to your account.");
+    } catch (error) {
+      if ([401, 403].includes(error.response?.status)) {
+        localStorage.removeItem("access_token");
+        router.replace("/signin");
+      }
+      setPlanningFormError(
+        getApiErrorMessage(error, "Unable to generate your trip plan."),
+      );
+    } finally {
+      setIsTyping(false);
+    }
   };
 
   const togglePlanningCategory = (category) => {
@@ -732,6 +939,7 @@ export default function DashboardPage() {
     setInput("");
     setIsTyping(false);
     setDetails({
+      origin: "",
       destination: "",
       startDate: "",
       endDate: "",
@@ -743,6 +951,7 @@ export default function DashboardPage() {
     setActivePlan(null);
     setNotice("");
     setPlanningForm({
+      origin: "",
       destination: "",
       startDate: "",
       endDate: "",
@@ -781,12 +990,12 @@ export default function DashboardPage() {
               </p>
 
               <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
-                Let's plan your next adventure
+                Let&apos;s plan your next adventure
               </h1>
 
               <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">
                 Describe your ideal trip, refine your itinerary through
-                conversation, and approve your proposal when you're satisfied.
+                conversation, and approve your proposal when you&apos;re satisfied.
               </p>
             </div>
 
@@ -1020,8 +1229,8 @@ export default function DashboardPage() {
               </div>
 
               <p className="mt-2 text-center text-[10px] text-slate-600">
-                TravelAI demo · Review and approve the proposal before any
-                booking workflow.
+                TravelAI · Review and approve the proposal before any booking
+                workflow.
               </p>
             </motion.form>
           </motion.section>

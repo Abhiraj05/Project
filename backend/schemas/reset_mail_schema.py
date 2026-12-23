@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field 
 
-# reset mail schema
+# Validates the email address used to request a password-reset code.
 class ResetMailSchema(BaseModel):
     user_email: str = Field(description="user email")

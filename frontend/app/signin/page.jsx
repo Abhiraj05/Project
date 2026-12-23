@@ -91,6 +91,7 @@ export default function SignIn() {
     setSubmitting(true);
 
     try {
+      // POST /auth/signin: authenticate the user and obtain an access token.
       const response = await axios.post(
         `${process.env.NEXT_PUBLIC_API_URL}/auth/signin`,
         {

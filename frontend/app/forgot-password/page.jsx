@@ -82,10 +82,11 @@ export default function ForgotPassword() {
     try {
       setLoading(true);
 
+      // POST /auth/reset-password: request a password-reset OTP by email.
       const response = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/forgot-password`,
+        `${process.env.NEXT_PUBLIC_API_URL}/auth/reset-password`,
         {
-          email: formData.email.trim(),
+          user_email: formData.email.trim().toLowerCase(),
         },
       );
 
@@ -206,7 +207,7 @@ export default function ForgotPassword() {
                   transition={{ duration: 0.6, delay: 0.3 }}
                   className="mt-3 text-sm leading-6 text-slate-400"
                 >
-                  Enter your email address and we'll send you a secure link to
+                  Enter your email address and we&apos;ll send you a code to
                   reset your password.
                 </motion.p>
               </div>
@@ -270,7 +271,7 @@ export default function ForgotPassword() {
                         }}
                         className="mt-5 w-full rounded-xl bg-blue-500 py-3.5 text-sm font-semibold text-white shadow-lg shadow-blue-500/10 transition-colors duration-300 hover:bg-blue-400 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {loading ? "Sending..." : "Send Reset Link →"}
+                        {loading ? "Sending..." : "Send Verification Code →"}
                       </motion.button>
                     </motion.form>
                   ) : (
@@ -301,12 +302,26 @@ export default function ForgotPassword() {
                       </h2>
 
                       <p className="mt-3 wrap-break-word text-sm leading-6 text-slate-400">
-                        We've sent password reset instructions to{" "}
+                        We&apos;ve sent a verification code to{" "}
                         <span className="font-medium text-blue-400">
                           {email}
                         </span>
-                        . Check your inbox and follow the link to continue.
+                        . Enter the code to continue resetting your password.
                       </p>
+
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.03 }}
+                        whileTap={{ scale: 0.97 }}
+                        onClick={() =>
+                          router.push(
+                            `/verify-otp?email=${encodeURIComponent(formData.email.trim().toLowerCase())}`,
+                          )
+                        }
+                        className="mt-6 w-full rounded-xl bg-blue-500 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-400"
+                      >
+                        Enter verification code
+                      </motion.button>
 
                       <motion.button
                         type="button"

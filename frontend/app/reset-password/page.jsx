@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import Loader from "@/components/Loader";
@@ -14,6 +14,7 @@ export default function ResetPassword() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [success, setSuccess] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [resetToken, setResetToken] = useState("");
 
   const [formData, setFormData] = useState({
     password: "",
@@ -40,6 +41,14 @@ export default function ResetPassword() {
       show: false,
     }));
   };
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(
+      () => setResetToken(sessionStorage.getItem("password_reset_token") || ""),
+      0,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, []);
 
   const handleNavigate = (route) => {
     setLoading(true);
@@ -79,14 +88,20 @@ export default function ResetPassword() {
       return;
     }
 
+    if (!resetToken) {
+      showToast("Your reset session is missing or expired. Request a new code.", "error");
+      return;
+    }
+
     try {
       setLoading(true);
 
+      // POST /auth/update-password: set a new password using the verified reset token.
       const response = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/reset-password`,
+        `${process.env.NEXT_PUBLIC_API_URL}/auth/update-password`,
         {
-          password: password,
-          confirm_password: confirmPassword,
+          user_password: password,
+          reset_token: resetToken,
         },
       );
 
@@ -100,7 +115,9 @@ export default function ResetPassword() {
         confirmPassword: "",
       });
 
+      sessionStorage.removeItem("password_reset_token");
       setSuccess(true);
+      setTimeout(() => router.replace("/signin"), 1200);
     } catch (error) {
       const message =
         error.response?.data?.detail ||

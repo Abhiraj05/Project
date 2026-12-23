@@ -9,14 +9,19 @@ router = APIRouter(prefix="/public",
 
 @router.post("/contact")
 async def send_feedback(contact: ContactSchema):
+    """send the submitted feedback to the configured email queue."""
     try:
-        email_sub = "Feedback for Your Website"
         email_body = contact_body(
-            contact.user_name, contact.category, contact.feedback)
-        await create_mail(email_sub, contact.user_email, email_body)
+            contact.email,
+            ", ".join(contact.category),
+            contact.feedback,
+        )
+        await create_mail(contact.subject, contact.email, email_body)
 
         return {"message": "feedback sent successfully !"}
 
-    except:
+    except Exception as exc:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="failed to send feedback email !")
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="failed to send feedback email !",
+        ) from exc

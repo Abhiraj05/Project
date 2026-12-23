@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from datetime import date, timedelta
 from typing import Any, Literal
 
+# Allowed travel-interest values accepted when creating a trip plan.
 TravelInterest = Literal[
     "adventure",
     "culture",
@@ -12,11 +13,13 @@ TravelInterest = Literal[
 ] 
 
 
+# Describes the budget allocated to one trip date.
 class DailyBudgetAllocation(BaseModel):
     date: date
     amount_inr: int = Field(ge=0)
 
 
+# Validates budget categories and daily allowances for a whole travel group.
 class TripBudgetAllocation(BaseModel):
     """Gemini's whole-group INR envelopes, validated independently in Python."""
 
@@ -41,6 +44,7 @@ class TripBudgetAllocation(BaseModel):
             self.other_inr,
         ))
 
+# Validates the trip details submitted for itinerary generation.
 class TripPlanCreate(BaseModel):
     origin: str = Field(min_length=2, max_length=100)
     destination: str = Field(description="name of the destination", min_length=2, max_length=100)
@@ -61,6 +65,7 @@ class TripPlanCreate(BaseModel):
         return self
 
 
+# Describes flight search status, returned options, and any search note.
 class FlightInformation(BaseModel):
     search_status: Literal["success", "unavailable"] = "unavailable"
     # Flight tool response fields can vary; preserve the returned data as-is.
@@ -70,6 +75,7 @@ class FlightInformation(BaseModel):
     search_note: str | None = Field(default=None, max_length=300)
 
 
+# Represents a recommended accommodation or restaurant.
 class PlaceRecommendation(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     provider_id: str | None = Field(default=None, max_length=512)
@@ -77,6 +83,7 @@ class PlaceRecommendation(BaseModel):
     price_note: str | None = Field(default=None, max_length=200)
 
 
+# Groups estimated trip costs by expense category.
 class TripCostBreakdown(BaseModel):
     flights: float = Field(ge=0)
     accommodation: float = Field(ge=0)
@@ -85,6 +92,7 @@ class TripCostBreakdown(BaseModel):
     activities: float = Field(ge=0)
 
 
+# Describes one planned activity within a trip day.
 class TripActivity(BaseModel):
     provider_id: str | None = Field(default=None, max_length=512)
     time: str | None = Field(default=None, max_length=40)
@@ -93,6 +101,7 @@ class TripActivity(BaseModel):
     estimated_cost: float = Field(default=0, ge=0)
 
 
+# Groups the date, title, and activities for one day in an itinerary.
 class TripDay(BaseModel):
     day_number: int = Field(ge=1, le=31)
     date: date
@@ -100,6 +109,7 @@ class TripDay(BaseModel):
     activities: list[TripActivity] = Field(min_length=1, max_length=1)
 
 
+# Defines the generated trip itinerary and its estimated costs and details.
 class CustomTripItinerary(BaseModel):
     origin: str = Field(min_length=2, max_length=100)
     destination: str = Field(min_length=2, max_length=100)
@@ -148,6 +158,7 @@ class CustomTripItinerary(BaseModel):
         return self
 
 
+# Describes trip-plan fields returned from a database-backed record.
 class TripPlanFetch(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

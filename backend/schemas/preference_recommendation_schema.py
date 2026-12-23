@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 
 
+# Describes one destination suggested from the user's travel preferences.
 class DestinationRecommendation(BaseModel):
     destination_name: str
     country: str
@@ -13,5 +14,6 @@ class DestinationRecommendation(BaseModel):
     best_time_to_visit: str
 
 
+# Wraps the destination recommendations returned by the recommendation service.
 class PreferenceRecommendationSchema(BaseModel):
     recommendations: list[DestinationRecommendation]
